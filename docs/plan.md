@@ -69,3 +69,10 @@ A tool package may export `manifest` (`slug`, `title`, `description`, `groups`) 
 5. **Module contract**: types, mounting, example module; optional `manifestUrl` overlay.
 
 See `docs/TODO.md` for the checklist.
+
+
+## Future direction: MCP Gateway
+
+The next proposed extension to the Tool Hub ecosystem is a separate MCP Gateway for AI clients. The existing application remains the lightweight, human-facing portal; it will not become the MCP protocol gateway. The gateway will provide a single authenticated MCP endpoint, generic capability discovery and invocation, downstream MCP server management, and per-user OAuth connections to external providers. The portal may later link to gateway guides and account management.
+
+The architecture and staged implementation plan is in [docs/mcp-gateway-plan.md](mcp-gateway-plan.md).
