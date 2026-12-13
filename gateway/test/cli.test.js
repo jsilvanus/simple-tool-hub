@@ -7,6 +7,8 @@ import { createDownstreamManager } from '../src/downstream/manager.js';
 import { validateConfig } from '../src/config.js';
 import { startLegacyServer, LEGACY_TOOLS } from './fixtures/legacy-server.js';
 import { listen } from './helpers.js';
+import { dbSkip, withTestDatabase } from './helpers-db.js';
+import { createCipher, parseKeyRing } from '../src/accounts/crypto.js';
 
 const TOKEN = 'cli-admin-token-for-tests';
 const ENV = { GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true' };
@@ -111,3 +113,39 @@ test('an unknown approve target exits 1', async () => {
     await h.close();
   }
 });
+
+test('rekey needs GATEWAY_TOKEN_KEYS and DATABASE_URL, and names no key in its errors', async () => {
+  const errors = [];
+  const io = { out: () => {}, err: (s) => errors.push(s) };
+  const secret = Buffer.alloc(32, 5).toString('base64');
+  assert.equal(await run(['rekey'], { ...io, env: { DATABASE_URL: 'postgres://x' } }), 2);
+  assert.match(errors.at(-1), /GATEWAY_TOKEN_KEYS must hold at least one/);
+  assert.equal(await run(['rekey'], { ...io, env: { GATEWAY_TOKEN_KEYS: `k1:${secret}` } }), 2);
+  assert.match(errors.at(-1), /DATABASE_URL must be set/);
+  assert.equal(await run(['rekey'], { ...io, env: { DATABASE_URL: 'postgres://x', GATEWAY_TOKEN_KEYS: 'k1:short' } }), 2);
+  assert.ok(!errors.join('\n').includes(secret));
+});
+
+test('rekey re-encrypts under the active key and reports the counts', { skip: dbSkip }, () => withTestDatabase(async (db) => {
+  await db.users.upsertSignIn('cli-user', null);
+  await db.pool.query(
+    `INSERT INTO connected_accounts (id, user_sub, provider_id, provider_subject, token_ciphertext, token_kid)
+     VALUES ('11111111-1111-1111-1111-111111111111', 'cli-user', 'tunnus', 'p1', '\\x00', 'old')`,
+  );
+  const old = Buffer.alloc(32, 1).toString('base64');
+  const fresh = Buffer.alloc(32, 2).toString('base64');
+  const oldCipher = createCipher(parseKeyRing(`old:${old}`));
+  await db.pool.query('UPDATE connected_accounts SET token_ciphertext = $1', [oldCipher.encrypt('{"access_token":"t"}', 'cli-user|tunnus|11111111-1111-1111-1111-111111111111')]);
+  const out = [];
+  const code = await run(['rekey'], {
+    env: { DATABASE_URL: 'postgres://unused', GATEWAY_TOKEN_KEYS: `new:${fresh},old:${old}` },
+    out: (s) => out.push(s),
+    err: (s) => out.push(s),
+    // The test database handle stays open for the test's own assertions.
+    openDb: async () => ({ ...db, close: async () => {} }),
+  });
+  assert.equal(code, 0, out.join('\n'));
+  assert.match(out[0], /re-encrypted 1 connected-account tokens and 0 pending connections under key new/);
+  const { rows } = await db.pool.query('SELECT token_kid FROM connected_accounts');
+  assert.deepEqual(rows, [{ token_kid: 'new' }]);
+}));

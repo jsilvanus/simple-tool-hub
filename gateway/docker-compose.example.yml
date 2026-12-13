@@ -38,6 +38,10 @@ services:
       # OIDC_CLIENT_ID: gateway-browser
       # OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       # OIDC_REDIRECT_URI: https://gateway.example.org/gateway/auth/callback
+      # Connected accounts (config "providers") need DATABASE_URL, the browser login above, and this key
+      # ring (kid:base64 of 32 random bytes, first entry active). Back the keys up: without them the
+      # stored provider tokens cannot be read.
+      # GATEWAY_TOKEN_KEYS: ${GATEWAY_TOKEN_KEYS:-}
     networks:
       - proxy
     labels:

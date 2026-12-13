@@ -20,14 +20,19 @@ import { pathToFileURL } from 'node:url';
  *   exposeTools: ExposeTools | null }} ServerConfig
  *   (`exposeTools` null means inherit the gateway default)
  * @typedef {'generic' | 'direct'} ExposeTools
- * @typedef {{ servers: ServerConfig[], exposeTools: ExposeTools }} GatewayConfig
+ * @typedef {{ id: string, title: string, issuer: string | null, authorizationEndpoint: string | null,
+ *   tokenEndpoint: string | null, revocationEndpoint: string | null, userinfoEndpoint: string | null,
+ *   clientId: string, clientSecretEnv: string, scopes: string[], resource: string[],
+ *   accountLabelClaim: string | null, usePkce: boolean }} ProviderConfig
+ *   (connected-account providers; `resource` is always a list, empty when none is set)
+ * @typedef {{ servers: ServerConfig[], exposeTools: ExposeTools, providers: ProviderConfig[] }} GatewayConfig
  */
 
 const ID_RE = /^[a-z0-9-]+$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
-const TOP_KEYS = ['servers', 'exposeTools'];
+const TOP_KEYS = ['servers', 'exposeTools', 'providers'];
 const EXPOSE_MODES = Object.freeze(['generic', 'direct']);
 const SERVER_KEYS = [
   'id', 'title', 'description', 'enabled', 'transport', 'groups', 'auth', 'tools', 'policy', 'limits',
@@ -103,6 +108,12 @@ function stringList(v, where) {
   if (!Array.isArray(v)) fail(`${where} must be an array`);
   return v.map((item, i) => requireString(item, `${where}[${i}]`));
 }
+
+const PROVIDER_KEYS = [
+  'id', 'title', 'issuer', 'authorizationEndpoint', 'tokenEndpoint', 'revocationEndpoint', 'userinfoEndpoint',
+  'clientId', 'clientSecretEnv', 'scopes', 'resource', 'accountLabelClaim', 'usePkce',
+];
+const CLAIM_NAME_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 /** True for loopback, RFC 1918, link-local and unique-local addresses, and localhost names. */
 export function isPrivateHost(hostname) {
@@ -244,6 +255,88 @@ function normalizeLimits(raw, where) {
 }
 
 /**
+ * A connected-account provider (docs/mcp-gateway-plan.md section 7). Two shapes:
+ * - discovery: `issuer` only; the endpoints come from its metadata (RFC 8414 or OIDC discovery);
+ * - explicit: `authorizationEndpoint` and `tokenEndpoint`, with optional `revocationEndpoint`,
+ *   `userinfoEndpoint` and an `issuer` identifier. The identifier is what an ID token's `iss` and an
+ *   RFC 9207 `iss` parameter are checked against, so `openid` in `scopes` needs it.
+ * @param {any} raw
+ * @param {number} index
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {ProviderConfig}
+ */
+function normalizeProvider(raw, index, env) {
+  const where = `providers[${index}]`;
+  requireObject(raw, where);
+  checkKeys(raw, PROVIDER_KEYS, where);
+  const id = requireString(raw.id, `${where}.id`);
+  if (!ID_RE.test(id)) fail(`${where}.id must match ^[a-z0-9-]+$`);
+  const at = `providers[${id}]`;
+
+  const explicit = raw.authorizationEndpoint !== undefined || raw.tokenEndpoint !== undefined;
+  if (explicit) {
+    if (raw.authorizationEndpoint === undefined || raw.tokenEndpoint === undefined) {
+      fail(`${at} needs both authorizationEndpoint and tokenEndpoint`);
+    }
+  } else {
+    if (raw.issuer === undefined) fail(`${at} needs issuer, or authorizationEndpoint and tokenEndpoint`);
+    if (raw.revocationEndpoint !== undefined || raw.userinfoEndpoint !== undefined) {
+      fail(`${at}: revocationEndpoint and userinfoEndpoint are only for explicit endpoints; the issuer's metadata provides them`);
+    }
+  }
+
+  const issuer = raw.issuer === undefined ? null : issuerIdentifier(raw.issuer, `${at}.issuer`, env);
+  const scopes = stringList(raw.scopes, `${at}.scopes`);
+  for (const scope of scopes) if (/\s/.test(scope)) fail(`${at}.scopes must not contain spaces`);
+  if (scopes.includes('openid') && issuer === null) fail(`${at} requests the openid scope, which needs issuer`);
+
+  return {
+    id,
+    title: requireString(raw.title, `${at}.title`),
+    issuer,
+    authorizationEndpoint: raw.authorizationEndpoint === undefined ? null : checkUrl(raw.authorizationEndpoint, `${at}.authorizationEndpoint`, env),
+    tokenEndpoint: raw.tokenEndpoint === undefined ? null : checkUrl(raw.tokenEndpoint, `${at}.tokenEndpoint`, env),
+    revocationEndpoint: raw.revocationEndpoint === undefined ? null : checkUrl(raw.revocationEndpoint, `${at}.revocationEndpoint`, env),
+    userinfoEndpoint: raw.userinfoEndpoint === undefined ? null : checkUrl(raw.userinfoEndpoint, `${at}.userinfoEndpoint`, env),
+    clientId: requireString(raw.clientId, `${at}.clientId`),
+    clientSecretEnv: requireEnvRef(raw.clientSecretEnv, `${at}.clientSecretEnv`, env),
+    scopes,
+    resource: resourceList(raw.resource, `${at}.resource`, env),
+    accountLabelClaim: raw.accountLabelClaim === undefined ? null : claimName(raw.accountLabelClaim, `${at}.accountLabelClaim`),
+    usePkce: optionalBool(raw.usePkce, true, `${at}.usePkce`),
+  };
+}
+
+/** An issuer URL or identifier: https, no query or fragment, no trailing slash. */
+function issuerIdentifier(value, where, env) {
+  const href = checkUrl(value, where, env);
+  const url = new URL(href);
+  if (url.search || url.hash) fail(`${where} must not have a query or fragment`);
+  return href.replace(/\/+$/, '');
+}
+
+/** RFC 8707 resource indicators: one URL or a list of URLs. Always returned as a list. No fragment. */
+function resourceList(v, where, env) {
+  if (v === undefined) return [];
+  if (typeof v === 'string') return [resourceUrl(v, where, env)];
+  if (!Array.isArray(v) || v.length === 0) fail(`${where} must be a URL or a non-empty array of URLs`);
+  return v.map((item, i) => resourceUrl(item, `${where}[${i}]`, env));
+}
+
+/** @param {any} value @param {string} where @param {NodeJS.ProcessEnv} env */
+function resourceUrl(value, where, env) {
+  const href = checkUrl(value, where, env);
+  if (new URL(href).hash) fail(`${where} must not have a fragment (RFC 8707)`);
+  return href;
+}
+
+/** @param {any} v @param {string} where */
+function claimName(v, where) {
+  if (typeof v !== 'string' || !CLAIM_NAME_RE.test(v)) fail(`${where} must be a claim name`);
+  return v;
+}
+
+/**
  * @param {any} raw
  * @param {number} index
  * @param {NodeJS.ProcessEnv} env
@@ -307,7 +400,19 @@ export function validateConfig(raw, { env = process.env } = {}) {
     ids.add(normalized.id);
     return normalized;
   });
-  return deepFreeze({ servers, exposeTools: exposeMode(raw.exposeTools, 'exposeTools') ?? 'generic' });
+  if (raw.providers !== undefined && !Array.isArray(raw.providers)) fail('providers must be an array');
+  const providerIds = new Set();
+  const providers = (raw.providers ?? []).map((provider, i) => {
+    const normalized = normalizeProvider(provider, i, env);
+    if (providerIds.has(normalized.id)) fail(`duplicate provider id "${normalized.id}"`);
+    providerIds.add(normalized.id);
+    return normalized;
+  });
+  return deepFreeze({
+    servers,
+    exposeTools: exposeMode(raw.exposeTools, 'exposeTools') ?? 'generic',
+    providers,
+  });
 }
 
 /**

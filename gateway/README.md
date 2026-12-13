@@ -43,6 +43,7 @@ docker run --rm -p 3000:3000 -v "$PWD/gateway.config.js:/config/gateway.config.j
 | `DATABASE_URL` | PostgreSQL connection string (`postgres://...`). Optional. Set it and the gateway applies migrations at startup, stores capability pins and audit rows in the database, and enables the browser login when its settings are also present. Unset, pins are in memory and audit goes to stdout only. Never logged. |
 | `AUDIT_RETENTION_DAYS` | Days to keep audit rows, default `90`, positive integer. Used by the daily purge and `gateway-admin purge`. Only meaningful with `DATABASE_URL`. |
 | `SESSION_SECRET` | Signs the browser session and login cookies. At least 32 characters. Required, with the three `OIDC_CLIENT_*` / `OIDC_REDIRECT_URI` settings, for the browser login. Never logged. |
+| `GATEWAY_TOKEN_KEYS` | Key ring that encrypts connected-account tokens: `kid1:base64,kid2:base64`, first entry active, each key 32 random bytes in base64. Required when the config has `providers`. Never logged. See [Connected accounts](#connected-accounts). |
 | `OIDC_CLIENT_ID` | The gateway's browser client at Tunnus (confidential, code flow with PKCE). Also the audience that back-channel logout tokens must carry. |
 | `OIDC_CLIENT_SECRET` | The browser client's secret. Never logged. |
 | `OIDC_REDIRECT_URI` | Public URL of `/auth/callback`, for example `https://gateway.example.org/gateway/auth/callback`. Its path must be `BASE_PATH` + `/auth/callback`. |
@@ -73,12 +74,12 @@ Enabled only when the settings in [Environment](#environment) are all present. T
 
 - `GET <BASE_PATH>/auth/login` redirects to Tunnus with the authorization code flow, PKCE (S256), a state and a nonce. The state, nonce and PKCE verifier sit in a signed, HttpOnly cookie that lasts 10 minutes and is cleared at the callback. The scope is `openid email`.
 - `GET <BASE_PATH>/auth/callback` checks the state, nonce and PKCE with `openid-client`, upserts the user row and creates a session. The session id is random, and the cookie holds only a signed `sid`. Sessions last 8 hours. Cookies are HttpOnly, `SameSite=Lax`, and `Secure` when `OIDC_REDIRECT_URI` is https.
-- `GET <BASE_PATH>/account` shows the signed-in email and a "Connected accounts" placeholder (phase 8 fills it). It sends `Cache-Control: no-store`, a CSP that allows no scripts, and `frame-ancestors 'none'`. Every dynamic value is HTML-escaped.
+- `GET <BASE_PATH>/account` shows the signed-in email and the connected accounts (see [Connected accounts](#connected-accounts)). It sends `Cache-Control: no-store`, a CSP that allows no scripts, and `frame-ancestors 'none'`. Every dynamic value is HTML-escaped.
 - `POST <BASE_PATH>/auth/logout` signs out. It needs the per-session CSRF token from the account page, and the session cookie is `SameSite=Lax`. It deletes the session row, so a copy of the cookie stops working too. It does not sign the user out of Tunnus.
 - `POST <BASE_PATH>/auth/backchannel-logout` takes a form field `logout_token` (OpenID Connect Back-Channel Logout 1.0). The token must have an RS256 signature from the issuer's keys, `iss` equal to `OIDC_ISSUER`, `aud` containing `OIDC_CLIENT_ID`, a numeric `iat` at most 5 minutes old, the `http://schemas.openid.net/event/backchannel-logout` event, a `sub`, and a `jti`. It must not have a `nonce`, and a `jti` is accepted once. An `exp` is honoured when present. A token with only `sid` is refused, because sessions are keyed by `sub` (Tunnus sends `sub`). Answers: `200` when applied (also when the subject had no sessions), `400` for an invalid or replayed token, `503` when the issuer's keys cannot be fetched. Every answer carries `Cache-Control: no-store`.
 - A valid logout token deletes all browser sessions of its `sub` and drops the cached group lookups for that `sub`. A bearer token whose groups came from userinfo is then looked up again on its next call, so a revoked session is noticed there; a token that carries its own `groups` claim is not looked up. It does not revoke MCP access tokens, which remain valid until their own `exp`, and it does not delete connected accounts (phase 8 marks them suspended).
 
-Not done yet: RP-initiated logout (Tunnus's end-session endpoint), connected accounts and the provider flows (phase 8), and rate limits on the back-channel endpoint. The browser client must be registered at Tunnus as described in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), section 8.
+Not done yet: RP-initiated logout (Tunnus's end-session endpoint), and rate limits on the back-channel endpoint. The browser client must be registered at Tunnus as described in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), section 8.
 
 
 ### Proxy note: where the metadata document lives
@@ -92,6 +93,41 @@ https://gateway.example.org/gateway/.well-known/oauth-protected-resource/mcp
 It is not at `https://gateway.example.org/.well-known/oauth-protected-resource/gateway/mcp`, which is where RFC 9728 places it for a prefixed resource. The gateway cannot serve the host root behind a prefix. Every `401` from `/mcp` carries `WWW-Authenticate: Bearer resource_metadata="..."` with the real URL, and MCP clients follow that parameter, so the path above is what they use.
 
 The proxy must therefore route both `<BASE_PATH>/mcp` and `<BASE_PATH>/.well-known/oauth-protected-resource` to the gateway, without stripping the prefix. Serving the metadata at the RFC 9728 host-root path would need a rewrite rule that maps it onto `<BASE_PATH>/.well-known/...`. The gateway does not require it.
+
+## Connected accounts
+
+Phase 8. A gateway user can connect accounts at providers that the administrator configures (top-level `providers` in the config file). A server with `auth: { mode: 'user' }` will use those accounts; that wiring is phase 9, so for now the accounts are stored and managed but no invocation uses them. Connected accounts need `DATABASE_URL`, the browser login and `GATEWAY_TOKEN_KEYS`. Startup fails with a message naming the missing setting otherwise.
+
+Each provider is one of two shapes. Discovery: `issuer` alone, and the endpoints come from the issuer's metadata (OIDC or RFC 8414). Explicit: `authorizationEndpoint` and `tokenEndpoint`, with optional `revocationEndpoint`, `userinfoEndpoint` and an `issuer` identifier. The identifier is what an ID token's `iss` and an RFC 9207 `iss` parameter are checked against, so `openid` in `scopes` needs it.
+
+| Field | Meaning |
+|---|---|
+| `id` | `[a-z0-9-]+`, unique. Appears in URLs (`/account/connect/<id>`). |
+| `title` | Shown on the account page. |
+| `issuer` / `authorizationEndpoint` / `tokenEndpoint` / `revocationEndpoint` / `userinfoEndpoint` | Endpoints, https only (http only for private hosts with `GATEWAY_ALLOW_INSECURE_DOWNSTREAM=true`). No credentials, query or fragment. |
+| `clientId`, `clientSecretEnv` | The gateway's confidential client at the provider. The secret is read from the named variable, which must be set at startup. |
+| `scopes` | Array, may be empty. `openid` adds a nonce and validates the ID token. |
+| `resource` | RFC 8707 resource indicator, one URL or a non-empty list. Sent on the authorization and on every refresh. |
+| `accountLabelClaim` | Claim shown as the account label. Default: `email`, then the subject. |
+| `usePkce` | Default `true` (S256). Set `false` only for a provider that rejects PKCE. |
+
+Config example: [gateway.config.example.js](gateway.config.example.js). Provider setup at Tunnus is in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), section 10.
+
+**Flow.** The account page (`GET <BASE_PATH>/account`) lists each provider's accounts with their state, and offers connect, reconnect, make default and disconnect. Every action is a `POST` with the page's CSRF token, and each one acts only on accounts of the signed-in user.
+
+1. `POST <BASE_PATH>/account/connect/<provider>` stores a pending connection (single use, 10 minutes) bound to the user, the browser session and the provider, and redirects to the provider with PKCE S256, a random state, a nonce when `openid` is requested, and the `resource` parameters.
+2. `GET <BASE_PATH>/account/callback/<provider>` completes it. The state must exist, be unused and unexpired, and match the signed-in user and session; otherwise the answer is `400` and nothing changes. The code is exchanged with `openid-client` (state, `iss` and ID token checks as the protocol requires). The subject comes from the ID token, or from userinfo for a provider without one, and the account is created or, for the same provider subject, updated. The first account of a provider becomes its default.
+3. `POST <BASE_PATH>/account/accounts/<id>/default` and `POST <BASE_PATH>/account/accounts/<id>/disconnect` manage the accounts. Disconnect deletes the row and its tokens, revokes the refresh token and then the access token at the provider's revocation endpoint when it has one (best effort, 10 s limit), and hands the default to the oldest remaining account of that provider.
+
+**Tokens.** Each access and refresh token is stored as one AES-256-GCM blob in `connected_accounts.token_ciphertext`. The blob names its key (`kid`), holds a random 12-byte IV and a 16-byte tag, and is bound to `user_sub|provider_id|account_id` as additional data, so a copied row does not decrypt for another user or account. A pending connection's PKCE verifier is encrypted the same way. Keys come from `GATEWAY_TOKEN_KEYS`; the first entry encrypts new data and every entry decrypts. The database holds no plaintext token and no client secret.
+
+**Using a token (phase 9 and tests).** `getAccessToken(accountId, userSub)` returns an access token. It refreshes when the token expires within 60 seconds, with one refresh per account at a time (a process lock, and a row lock across processes), so concurrent callers share one refresh. A refresh the provider rejects with `invalid_grant` sets the account to `reauthorization_required`, and the user reconnects from the account page. A transient failure leaves the account as it is. An account that is `suspended` never returns a token.
+
+**States.** `active`; `reauthorization_required` (the provider rejected the refresh token: reconnect); `suspended` (a back-channel logout arrived for the user. Nothing is deleted, and the next browser sign-in makes the account `active` again).
+
+**Key rotation and backup.** Losing `GATEWAY_TOKEN_KEYS` makes every stored token unreadable. Users then reconnect; nothing else breaks. Keep a copy of the key ring in your secret store before the first connection. To rotate, put a new key first and keep the old one in the ring, then run `gateway-admin rekey`. It re-encrypts every stored token and pending verifier under the first key, in batches, each in its own transaction. It is safe to run again, and the old key can be removed once it reports nothing left to do.
+
+Connection events go to the audit log (`audit: 'account'`) and to `audit_events`: `connect`, `refresh_failed` (with its error class), `disconnect`, `suspend` and `reactivate`. They carry the account id and the provider id, never a label, a subject, or a token.
 
 ## Authentication (`AUTH_MODE=oauth`)
 
@@ -282,11 +318,15 @@ Rows the gateway keeps in PostgreSQL, when `DATABASE_URL` is set:
 |---|---|---|
 | `users` | `sub`, `email` (display only), created time, last sign-in time, state | Until the user row is deleted. No deletion job exists yet. |
 | `browser_sessions` | `sid` (random, not personal), `sub` | 8 hours from sign-in, and removed at sign-out or back-channel logout. Expired rows are purged daily. |
+| `connected_accounts` | `user_sub`, provider id, provider subject, account label (the provider's email or subject, for display), default flag, state, scopes, encrypted tokens and the key id | Until the user disconnects the account. Suspended accounts are kept until disconnected. Tokens are deleted at disconnect, and the provider is asked to revoke them. |
+| `oauth_states` | `user_sub`, browser session id, provider id, nonce, encrypted PKCE verifier | 10 minutes, then purged daily. A used state keeps no verifier. |
 | `audit_events` | `sub`, capability id, server id, outcome, duration, error class. Never arguments, results or emails. | `AUDIT_RETENTION_DAYS`, default 90. |
 | `capability_pins` | None: tool names, server ids and schema hashes | Until the capability is removed by an administrator. |
 | `logout_jti` | Token id only | Until the token's expiry, then purged. |
 
-Cookies carry no personal data: the session cookie holds a signed random `sid`, and the login cookie holds a state, a nonce and a PKCE verifier for at most 10 minutes. Connected-account rows and provider tokens arrive with phase 8 and will be listed here when they do.
+Cookies carry no personal data: the session cookie holds a signed random `sid`, and the login cookie holds a state, a nonce and a PKCE verifier for at most 10 minutes.
+
+Connected accounts hold what a provider told the gateway about the user (a subject identifier and, when the provider gives it, an email address used as the label), plus the provider's access and refresh tokens, encrypted. The gateway never returns a token to an AI client, and never logs one. A deployment that offers connected accounts should name the providers and these data in its privacy notice.
 
 ## Admin CLI
 
@@ -302,9 +342,10 @@ Cookies carry no personal data: the session cookie holds a signed random `sid`, 
 | `gateway-admin pending-approvals` | Capabilities that are `pending` or `changed`, with their status. |
 | `gateway-admin approve <capability-id>` | Re-pin a capability to its current hash, which makes it visible. |
 | `gateway-admin migrate` | Apply pending database migrations, reading `DATABASE_URL`. |
-| `gateway-admin purge` | Delete expired audit rows, logout token ids and browser sessions, reading `DATABASE_URL`. |
+| `gateway-admin purge` | Delete expired audit rows, logout token ids, browser sessions and pending connections, reading `DATABASE_URL`. |
+| `gateway-admin rekey` | Re-encrypt connected-account tokens and pending connections under the first key of `GATEWAY_TOKEN_KEYS`, reading `DATABASE_URL`. See [Connected accounts](#connected-accounts). |
 
-`gateway-admin migrate` and `gateway-admin purge` do not use the admin API. They open `DATABASE_URL` directly (applying pending migrations first), and `purge` uses `AUDIT_RETENTION_DAYS`. Run them where the database is reachable.
+`gateway-admin migrate`, `purge` and `rekey` do not use the admin API. They open `DATABASE_URL` directly (applying pending migrations first), `purge` uses `AUDIT_RETENTION_DAYS`, and `rekey` uses `GATEWAY_TOKEN_KEYS`. Run them where the database is reachable.
 
 Exit codes: 0 success, 1 gateway or request failure (including a 401 or an unknown id), 2 usage or missing configuration.
 

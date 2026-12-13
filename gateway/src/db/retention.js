@@ -17,7 +17,8 @@ export function parseRetentionDays(env) {
 }
 
 /**
- * Deletes expired rows once.
+ * Deletes expired rows once: audit rows past retention, logout token ids, browser sessions and pending
+ * connections past their expiry.
  * @param {import('pg').Pool} pool
  * @param {{ retentionDays: number, now?: Date }} options
  * @returns {Promise<{ auditEvents: number, logoutJtis: number }>}
@@ -27,6 +28,7 @@ export async function purgeExpired(pool, { retentionDays, now = new Date() }) {
   const audit = await pool.query('DELETE FROM audit_events WHERE at < $1', [cutoff]);
   const jtis = await pool.query('DELETE FROM logout_jti WHERE expires_at < $1', [now]);
   await pool.query('DELETE FROM browser_sessions WHERE expires_at < $1', [now]);
+  await pool.query('DELETE FROM oauth_states WHERE expires_at < $1', [now]);
   return { auditEvents: audit.rowCount ?? 0, logoutJtis: jtis.rowCount ?? 0 };
 }
 

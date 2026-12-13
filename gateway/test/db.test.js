@@ -9,7 +9,7 @@ import pg from 'pg';
 import { createCatalogue } from '../src/catalogue/index.js';
 import { validateConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/index.js';
-import { MIGRATION_LOCK_KEY, runMigrations } from '../src/db/migrate.js';
+import { listMigrations, MIGRATION_LOCK_KEY, runMigrations } from '../src/db/migrate.js';
 import { purgeExpired } from '../src/db/retention.js';
 import { run as runCli } from '../src/cli.js';
 import { dbSkip, schemaPool, TEST_DATABASE_URL, withTestDatabase } from './helpers-db.js';
@@ -38,13 +38,14 @@ async function withBareSchema(fn) {
 }
 
 test('migrations apply once; a second run applies nothing and the tables exist', { skip: dbSkip }, () => withTestDatabase(async (db, schema) => {
-  assert.deepEqual(db.applied, ['001_initial.sql']);
+  assert.deepEqual(db.applied, ['001_initial.sql', '002_connected_accounts.sql']);
   assert.deepEqual(await runMigrations(db.pool), []);
   const { rows } = await db.pool.query(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, [schema],
   );
   assert.deepEqual(rows.map((r) => r.table_name), [
-    'audit_events', 'browser_sessions', 'capability_pins', 'logout_jti', 'schema_migrations', 'users',
+    'audit_events', 'browser_sessions', 'capability_pins', 'connected_accounts', 'logout_jti', 'oauth_states',
+    'schema_migrations', 'users',
   ]);
 }));
 
@@ -57,14 +58,15 @@ test('a runner waits for the advisory lock, and concurrent runners apply each mi
   assert.equal(finished, false, 'the runner must wait while another session holds the lock');
   await holder.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
   holder.release();
-  assert.deepEqual(await running, ['001_initial.sql']);
+  assert.deepEqual(await running, ['001_initial.sql', '002_connected_accounts.sql']);
 }));
 
 test('two runners started together apply each migration exactly once', { skip: dbSkip }, () => withBareSchema(async (pool) => {
+  const shipped = (await listMigrations()).length;
   const [a, b] = await Promise.all([runMigrations(pool), runMigrations(pool)]);
-  assert.equal(a.length + b.length, 1);
+  assert.equal(a.length + b.length, shipped);
   const { rows } = await pool.query('SELECT count(*)::int AS n FROM schema_migrations');
-  assert.equal(rows[0].n, 1);
+  assert.equal(rows[0].n, shipped);
 }));
 
 test('a failing migration is rolled back completely and not recorded', { skip: dbSkip }, () => withBareSchema(async (pool) => {

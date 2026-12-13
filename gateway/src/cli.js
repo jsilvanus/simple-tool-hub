@@ -6,6 +6,8 @@ import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { openDatabase } from './db/index.js';
 import { parseRetentionDays, purgeExpired } from './db/retention.js';
+import { createCipher, parseKeyRing } from './accounts/crypto.js';
+import { rekeyAll } from './accounts/rekey.js';
 
 const USAGE = `Usage: gateway-admin <command>
 
@@ -15,16 +17,18 @@ const USAGE = `Usage: gateway-admin <command>
   approve <capability-id>   Approve a new or changed capability
   migrate                   Apply pending database migrations (no gateway needed)
   purge                     Delete audit rows past retention and expired logout tokens (no gateway needed)
+  rekey                     Re-encrypt connected-account tokens under the active GATEWAY_TOKEN_KEYS key (no gateway needed)
 
 Environment:
   GATEWAY_URL           Gateway base URL, including BASE_PATH (e.g. https://tools.example/gateway)
   GATEWAY_ADMIN_TOKEN   The gateway's GATEWAY_ADMIN_TOKEN
-  DATABASE_URL          For migrate and purge
-  AUDIT_RETENTION_DAYS  For purge, default 90`;
+  DATABASE_URL          For migrate, purge and rekey
+  AUDIT_RETENTION_DAYS  For purge, default 90
+  GATEWAY_TOKEN_KEYS    For rekey: the key ring, with the old key still in it and the new one first`;
 
 /** Command name -> number of positional arguments it takes. */
-const COMMANDS = { servers: 0, refresh: 1, 'pending-approvals': 0, approve: 1, migrate: 0, purge: 0 };
-const DATABASE_COMMANDS = new Set(['migrate', 'purge']);
+const COMMANDS = { servers: 0, refresh: 1, 'pending-approvals': 0, approve: 1, migrate: 0, purge: 0, rekey: 0 };
+const DATABASE_COMMANDS = new Set(['migrate', 'purge', 'rekey']);
 
 /** @param {string[]} headers @param {string[][]} rows */
 export function formatTable(headers, rows) {
@@ -48,9 +52,18 @@ async function runDatabaseCommand(command, env, { out, err, openDb }) {
     return 2;
   }
   let retentionDays;
+  let cipher;
   if (command === 'purge') {
     try {
       retentionDays = parseRetentionDays(env);
+    } catch (e) {
+      err(/** @type {Error} */ (e).message);
+      return 2;
+    }
+  }
+  if (command === 'rekey') {
+    try {
+      cipher = createCipher(parseKeyRing(env.GATEWAY_TOKEN_KEYS));
     } catch (e) {
       err(/** @type {Error} */ (e).message);
       return 2;
@@ -66,6 +79,9 @@ async function runDatabaseCommand(command, env, { out, err, openDb }) {
   try {
     if (command === 'migrate') {
       out(db.applied.length === 0 ? 'database is up to date' : `applied ${db.applied.join(', ')}`);
+    } else if (command === 'rekey') {
+      const counts = await rekeyAll({ pool: db.pool, cipher });
+      out(`re-encrypted ${counts.accounts} connected-account tokens and ${counts.pendingStates} pending connections under key ${cipher.activeKid}`);
     } else {
       const counts = await purgeExpired(db.pool, { retentionDays: /** @type {number} */ (retentionDays) });
       out(`purged ${counts.auditEvents} audit events and ${counts.logoutJtis} logout tokens (retention ${retentionDays} days)`);

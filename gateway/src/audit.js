@@ -33,3 +33,28 @@ export function auditInvoke(logger, event) {
   if (event.errorClass !== undefined) line.errorClass = event.errorClass;
   logger.info(line, 'audit');
 }
+
+/**
+ * Connected-account lifecycle events: connect, refresh_failed, disconnect, suspend, reactivate.
+ * Carries the account id and the provider id, never a label, a subject claim, a token or a provider
+ * message. `sub` is the gateway user id (an identifier, never an email).
+ * @typedef {'connect' | 'refresh_failed' | 'disconnect' | 'suspend' | 'reactivate'} AccountEvent
+ * @typedef {{ event: AccountEvent, sub: string, accountId: string, providerId: string, errorClass?: string }} AccountAudit
+ */
+
+/**
+ * @param {{ info: Function }} logger
+ * @param {AccountAudit} event
+ */
+export function auditAccount(logger, event) {
+  /** @type {Record<string, unknown>} */
+  const line = {
+    audit: 'account',
+    event: event.event,
+    sub: event.sub,
+    accountId: event.accountId,
+    provider: event.providerId,
+  };
+  if (event.errorClass !== undefined) line.errorClass = event.errorClass;
+  logger.info(line, 'audit');
+}

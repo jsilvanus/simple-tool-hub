@@ -15,6 +15,8 @@ import { createAdminRouter } from './admin/api.js';
 import { createInvoker, parseInvokeLimits } from './invoke.js';
 import { createUserLimiter } from './limits.js';
 import { createAccountRouter } from './account/index.js';
+import { createCipher, parseKeyRing } from './accounts/crypto.js';
+import { createConnectedAccounts } from './accounts/service.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
 
@@ -48,6 +50,7 @@ export function normalizeBasePath(value) {
  * @param {import('./db/index.js').Database | null} [deps.db]
  *   Database handle when DATABASE_URL is set. Enables audit rows and, with the browser-login settings,
  *   the account pages and back-channel logout (src/account/index.js).
+ *   Required when the config has providers, together with GATEWAY_TOKEN_KEYS and the browser login.
  * @returns {import('express').Express}
  */
 export function createApp({
@@ -73,6 +76,24 @@ export function createApp({
     isAvailable: (serverId) => Boolean(manager?.getTools(serverId)?.available),
   });
   const adminToken = env.GATEWAY_ADMIN_TOKEN || '';
+  // Connected accounts (phase 8): only with providers configured. Everything they need is checked here,
+  // so a missing setting stops the process at startup rather than failing on the first connect.
+  let connections = null;
+  if (config.providers.length > 0) {
+    if (!db) throw new Error('providers need DATABASE_URL: connected accounts are stored in the database');
+    if (!env.GATEWAY_TOKEN_KEYS) throw new Error('providers need GATEWAY_TOKEN_KEYS (see gateway/README.md, "Connected accounts")');
+    const cipher = createCipher(parseKeyRing(env.GATEWAY_TOKEN_KEYS));
+    if (!env.OIDC_REDIRECT_URI) {
+      throw new Error('connected accounts need the browser login settings (SESSION_SECRET, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI)');
+    }
+    let publicOrigin;
+    try {
+      publicOrigin = new URL(env.OIDC_REDIRECT_URI).origin;
+    } catch {
+      throw new Error('OIDC_REDIRECT_URI is not a valid URL');
+    }
+    connections = createConnectedAccounts({ db, providers: config.providers, cipher, env, publicOrigin, basePath, logger });
+  }
   // Built once per app, not per MCP server instance: the per-user limits must be shared across requests.
   const invoker = createInvoker({
     catalogue,
@@ -85,6 +106,8 @@ export function createApp({
 
   const app = express();
   app.disable('x-powered-by');
+  // Phase 9 reads connected accounts (getAccessToken) through this.
+  if (connections) app.locals.connectedAccounts = connections;
   app.set('trust proxy', true);
   app.use(pinoHttp({
     logger: logger.child({}, { redact: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]'] }),
@@ -160,7 +183,7 @@ export function createApp({
   }
   // Browser login and account pages: only with DATABASE_URL and the browser-login settings.
   const account = createAccountRouter({
-    env, basePath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0,
+    env, basePath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0, connections,
   });
   if (account) r.use(account);
   if (gate) {
