@@ -1,0 +1,47 @@
+# Example deployment of the MCP gateway behind Traefik. Placeholders only: replace gateway.example.org,
+# the path prefix, the issuer and every secret before use. Secrets come from an .env file next to this
+# file (never commit it). See README.md for every variable.
+services:
+  gateway:
+    image: ghcr.io/example-owner/toolhub-gateway:1.2.3   # pin a version or sha tag; main is the latest build
+    restart: unless-stopped
+    volumes:
+      # The server registry (copy gateway.config.example.js). Secrets are referenced by env var name only.
+      - ./gateway.config.js:/config/gateway.config.js:ro
+    environment:
+      GATEWAY_CONFIG: /config/gateway.config.js
+      PORT: "3000"
+      # Path prefix the reverse proxy routes to this service. Empty for the host root.
+      BASE_PATH: /gateway
+      AUTH_MODE: oauth
+      # Tunnus issuer, exactly as Tunnus's ISSUER (no trailing slash).
+      OIDC_ISSUER: https://id.example.org
+      # Public URL of /mcp. Its path must be BASE_PATH + /mcp, and it is the audience tokens must carry.
+      GATEWAY_RESOURCE_URL: https://gateway.example.org/gateway/mcp
+      # Comma-separated Tunnus groups allowed to use the gateway. Empty allows every authenticated user.
+      GATEWAY_GROUPS: example-group
+      LOG_LEVEL: info
+      GATEWAY_REFRESH_INTERVAL_MS: "600000"
+      GATEWAY_RATE_LIMIT_PER_MIN: "60"
+      GATEWAY_MAX_CONCURRENT: "4"
+      GATEWAY_ALLOW_INSECURE_DOWNSTREAM: "false"
+      # Secrets: set in .env. Admin API (gateway-admin) and metrics are off when these are empty.
+      GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      # Named by gateway.config.js (auth.valueEnv / auth.clientSecretEnv); placeholder names.
+      EXAMPLE_DOWNSTREAM_TOKEN: ${EXAMPLE_DOWNSTREAM_TOKEN:-}
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.gateway.rule=Host(`gateway.example.org`) && (PathPrefix(`/gateway/mcp`) || PathPrefix(`/gateway/.well-known/oauth-protected-resource`))
+      - traefik.http.routers.gateway.entrypoints=websecure
+      - traefik.http.routers.gateway.tls.certresolver=letsencrypt
+      - traefik.http.services.gateway.loadbalancer.server.port=3000
+    # Not routed publicly: /gateway/admin (uses GATEWAY_ADMIN_TOKEN) and /gateway/metrics. Reach them
+    # over an internal network only, or use the gateway-admin CLI from inside the cluster.
+
+networks:
+  proxy:
+    external: true

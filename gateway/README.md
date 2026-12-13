@@ -1,8 +1,8 @@
 # toolhub-gateway
 
-An MCP gateway for the Tool Hub: one MCP endpoint for AI clients in front of many managed MCP servers. This package is built in phases of the plan in [docs/mcp-gateway-plan.md](../docs/mcp-gateway-plan.md). Phase 2 adds gateway authentication (`AUTH_MODE=oauth`), phase 3 the downstream client manager, and phase 4 the capability catalogue with pinning, search and describe.
+An MCP gateway for the Tool Hub: one MCP endpoint for AI clients in front of many managed MCP servers. This package is built in phases of the plan in [docs/mcp-gateway-plan.md](../docs/mcp-gateway-plan.md). It has gateway authentication (`AUTH_MODE=oauth`), the downstream client manager, the capability catalogue with pinning, search and describe, and `invoke_capability` with policy, limits and audit.
 
-**Status:** `/mcp` serves two discovery tools, `search_capabilities` and `describe_capability`, over the capabilities of the configured downstream servers. Nothing can be invoked yet (phase 5). `AUTH_MODE=none` (default) needs no login; `AUTH_MODE=oauth` requires a Tunnus access token.
+**Status:** `/mcp` serves `search_capabilities`, `describe_capability` and `invoke_capability` over the downstream servers in the registry. `AUTH_MODE=none` (default) needs no login; `AUTH_MODE=oauth` requires a Tunnus access token. The image is built from `Dockerfile` by the `gateway-image` workflow, and `gateway-e2e` runs the gateway against a real Tunnus. Tunnus setup is in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), and an example Traefik deployment is in [docker-compose.example.yml](docker-compose.example.yml).
 
 ## Run
 
@@ -13,6 +13,14 @@ npm test && npm run lint && npm run typecheck
 ```
 
 Copy [gateway.config.example.js](gateway.config.example.js) to `gateway.config.js` to start. The Docker image (`Dockerfile`) runs the same entry point, `node src/server.js`, as user `node`.
+
+`npm test` runs the unit and integration tests in `test/*.test.js`. The live test in `test/e2e/` is not part of `npm test`: it needs a running Tunnus (see [Live test](#live-test)).
+
+```bash
+docker build -t toolhub-gateway .                      # from gateway/
+docker run --rm -p 3000:3000 -v "$PWD/gateway.config.js:/config/gateway.config.js:ro" \
+  -e GATEWAY_CONFIG=/config/gateway.config.js toolhub-gateway
+```
 
 ## Environment
 
@@ -33,7 +41,21 @@ Copy [gateway.config.example.js](gateway.config.example.js) to `gateway.config.j
 | `GATEWAY_RATE_LIMIT_PER_MIN` | Calls to `invoke_capability` per user in any sliding minute, default `60`, positive integer. Counted per `sub` (`anonymous` when `AUTH_MODE=none`). |
 | `GATEWAY_MAX_CONCURRENT` | `invoke_capability` calls one user may have in flight at once, default `4`, positive integer. |
 
+Two more variables belong to the CLI, not the server: `GATEWAY_URL` and `GATEWAY_ADMIN_TOKEN` (see [Admin CLI](#admin-cli)). Downstream secrets are never set here. A server's `auth` names the variable that holds its secret (`valueEnv`, `clientSecretEnv`), and the variable must be set or startup fails.
+
 Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document.
+
+### Proxy note: where the metadata document lives
+
+The gateway serves the protected-resource metadata under `BASE_PATH`, not at the host root. For `BASE_PATH=/gateway` and `GATEWAY_RESOURCE_URL=https://gateway.example.org/gateway/mcp` that is:
+
+```
+https://gateway.example.org/gateway/.well-known/oauth-protected-resource/mcp
+```
+
+It is not at `https://gateway.example.org/.well-known/oauth-protected-resource/gateway/mcp`, which is where RFC 9728 places it for a prefixed resource. The gateway cannot serve the host root behind a prefix. Every `401` from `/mcp` carries `WWW-Authenticate: Bearer resource_metadata="..."` with the real URL, and MCP clients follow that parameter, so the path above is what they use.
+
+The proxy must therefore route both `<BASE_PATH>/mcp` and `<BASE_PATH>/.well-known/oauth-protected-resource` to the gateway, without stripping the prefix. Serving the metadata at the RFC 9728 host-root path would need a rewrite rule that maps it onto `<BASE_PATH>/.well-known/...`. The gateway does not require it.
 
 ## Authentication (`AUTH_MODE=oauth`)
 
@@ -49,26 +71,76 @@ The gateway is an OAuth protected resource and Tunnus is its authorization serve
 
 ## Configuration reference
 
-`GATEWAY_CONFIG` names an ESM file whose default export is `{ servers: [...], exposeTools? }`. The top-level `exposeTools` is `"generic"` (default) or `"direct"`; see [Direct mode](#direct-mode). Validation fails fast on unknown keys, duplicate or malformed ids, non-https URLs, and environment variables that are referenced but not set. Secrets are never written in the file; they are referenced by env var name.
+`GATEWAY_CONFIG` names an ESM file whose default export is `{ servers: [...], exposeTools? }`. Unknown keys at any level are an error. Validation fails at startup on duplicate or malformed ids, non-https URLs (except the insecure case below), credentials in URLs, unsupported transports and modes, and environment variables that are referenced but not set. Secrets are never written in the file; they are referenced by env var name.
+
+Top level: `servers`, and `exposeTools` (`"generic"` default or `"direct"`; see [Direct mode](#direct-mode)).
 
 Each entry in `servers`:
 
-| Key | Default | Meaning |
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `id` | string | required | Stable id, `^[a-z0-9-]+$`. Starts every capability id on this server (`<id>.<tool>`). Must be unique. |
+| `title` | string | required | Display name. |
+| `description` | string | `""` | Short description. |
+| `enabled` | boolean | `true` | A disabled server is validated but not contacted. |
+| `transport` | object | required | `{ "type": "http", "url": "<url>" }`. `stdio` is not supported yet. The URL is https, or `http` for loopback and private hosts when `GATEWAY_ALLOW_INSECURE_DOWNSTREAM=true`. No credentials in the URL. |
+| `groups` | string[] | `[]` | Tunnus groups allowed to see and use the server. Empty means every user. |
+| `auth` | object | `{ "mode": "none" }` | One of the modes below. `user` is not supported yet. |
+| `tools` | object | `{}` | `allow`, `deny`: glob lists on tool names (`*` and `?` only). `groups`: map of exact tool name to the groups that may use it. Deny always wins. A non-empty `allow` hides every tool not listed. |
+| `policy` | object | `{ "readOnly": false, "allowDestructive": false }` | `readOnly: true` hides tools without `annotations.readOnlyHint: true`. `allowDestructive: false` hides tools with `annotations.destructiveHint: true` unless their exact name is in `tools.allow`. |
+| `limits` | object | `{ "timeoutMs": 30000, "maxResultBytes": 262144 }` | Positive integers. `timeoutMs` is the call deadline. `maxResultBytes` caps a result's JSON (see [Invoke](#invoke)). |
+| `capabilityProvider` | boolean | `false` | Server implements the capability-provider contract (see below). |
+| `trustUpdates` | boolean | `false` | Accept changed downstream tool metadata without approval (the new hash is pinned). |
+| `requireApproval` | boolean | `true` | Tools that appear after the server's first discovery wait for administrator approval. |
+| `exposeTools` | string | inherits top level | `"generic"` or `"direct"`, overriding the gateway default for this server. |
+
+`auth` modes:
+
+| Mode | Fields | Meaning |
 |---|---|---|
-| `id` | required | Stable id, `^[a-z0-9-]+$`. Used in capability ids later. |
-| `title` | required | Display name. |
-| `description` | `""` | Short description. |
-| `enabled` | `true` | Disabled servers are validated but not contacted. |
-| `transport` | required | `{ type: "http", url }`. `stdio` is not supported yet. |
-| `groups` | `[]` | Groups allowed to use the server. Empty means every user. |
-| `auth` | `{ mode: "none" }` | `none`; `{ mode: "header", name, valueEnv }`; or `{ mode: "client_credentials", tokenUrl \| issuer, clientId, clientSecretEnv, resource?, scope? }`. `user` is not supported yet. |
-| `tools` | `{}` | `allow` and `deny` (glob lists on tool names; `*` and `?` only) and `groups` (map of exact tool name to the groups that may use it). |
-| `policy` | `{ readOnly: false, allowDestructive: false }` | Hides tools by annotation. |
-| `limits` | `{ timeoutMs: 30000, maxResultBytes: 262144 }` | Positive integers. |
-| `capabilityProvider` | `false` | Server implements the capability-provider contract (later phase). |
-| `trustUpdates` | `false` | Accept changed downstream tool metadata without approval (re-pins it). |
-| `requireApproval` | `true` | Tools that appear after the server's first discovery wait for administrator approval. |
-| `exposeTools` | inherits the top-level value | `"generic"` or `"direct"`, overriding the gateway default for this server only. |
+| `none` | none | No credentials sent. |
+| `header` | `name` (header name), `valueEnv` (env var name) | Sends `<name>: <value of valueEnv>` on every request. The value is read at request time. |
+| `client_credentials` | `clientId`, `clientSecretEnv`, exactly one of `tokenUrl` or `issuer`, optional `resource`, optional `scope` | OAuth client credentials. `issuer` is discovered through `/.well-known/openid-configuration`. Tokens are cached until 60 s before expiry. |
+
+Example:
+
+```js
+export default {
+  servers: [
+    {
+      id: 'docs',
+      title: 'Documentation search',
+      enabled: true,
+      transport: { type: 'http', url: 'https://mcp.example.org/mcp' },
+      groups: ['staff'],
+      auth: { mode: 'header', name: 'X-Api-Key', valueEnv: 'DOCS_API_KEY' },
+      tools: { allow: ['search_*'], deny: [], groups: { search_private: ['admins'] } },
+      policy: { readOnly: true, allowDestructive: false },
+      limits: { timeoutMs: 20000, maxResultBytes: 131072 },
+      requireApproval: true,
+    },
+  ],
+};
+```
+
+A copy of the full shape is in [gateway.config.example.js](gateway.config.example.js).
+
+## Live test
+
+`test/e2e/run.js` runs the gateway (`src/server.js`, `AUTH_MODE=oauth`) against a Tunnus instance on `http://127.0.0.1:4000/id`, with a stateless fixture downstream server. It signs in as the seeded client in `test/e2e/clients.json` and checks that:
+
+- a token whose `resource` is the gateway's `/mcp` URL and whose `aud` matches it reaches `search_capabilities` and `invoke_capability` (the fixture's `fixture.sum` returns `5` for `2` and `3`);
+- a token for another resource the same client may use gets `401` with `error="invalid_token"`;
+- a request without a token gets `401`;
+- the access token never appears in the gateway log.
+
+Run it locally with Docker and Postgres as in `.github/workflows/gateway-e2e.yml`, from `gateway/`:
+
+```bash
+TUNNUS_ORIGIN=http://127.0.0.1:4000 TUNNUS_LOGS_CMD="docker logs tunnus 2>&1" node test/e2e/run.js
+```
+
+`gateway/test/e2e/gateway.e2e.config.js` is the registry it uses. The Tunnus side is described in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md). The live test uses a seeded client, not a Client ID Metadata Document: Tunnus fetches those over https from a public host, which a loopback test instance cannot provide.
 
 ## Downstream servers
 
@@ -145,7 +217,7 @@ A downstream tool that returns `isError: true` is a normal result with `isError`
 
 **Per-user limits** (in memory, `src/limits.js`): a sliding one-minute window of `GATEWAY_RATE_LIMIT_PER_MIN` calls and a cap of `GATEWAY_MAX_CONCURRENT` in flight, keyed by `sub`. Keys with no recent calls and nothing in flight are swept about once a minute. Limit state is lost on restart and is not shared between gateway instances.
 
-## Audit and data held
+## Audit
 
 Every `invoke_capability` call writes one line through the gateway logger at `info`:
 
@@ -155,18 +227,24 @@ Every `invoke_capability` call writes one line through the gateway logger at `in
 
 `outcome` is `ok`, `tool_error`, `denied`, `invalid`, `rate_limited`, `timeout` or `error`. `errorClass` is added when there is a failure: a fixed code such as `invalid_arguments`, `timeout`, `unavailable`, `downstream_error`, `cancelled`, `rate_limited` or `internal`. `server` is `null` for a denied or rate-limited call, where the server is not disclosed. Audit lines never contain arguments, results, tokens, emails or downstream messages. The capability id is the caller's id, at most 128 characters. Lines go to stdout (the JSON logger); retention is the log collector's job until the database arrives in phase 7 (`AUDIT_RETENTION_DAYS`).
 
-**Data the gateway holds about a user:**
+## Data held
 
-- `sub` and `email` from the verified token, for the length of one request. `email` is not stored or logged by the invoke path.
-- Per-user limit counters, keyed by `sub`, in memory only.
-- Audit lines with `sub` and capability id, in the log stream.
-- Account labels and connected-account rows arrive with later phases and will be listed here when they do.
+The data below is what the gateway holds about a user today. Deployments should name it in their privacy notice.
 
-Deployments should name these in their privacy notice.
+| Data | Source | Where it lives | Kept for |
+|---|---|---|---|
+| `sub` | Verified access token | Request context; audit lines; per-user limit counters (in memory) | Audit lines stay in the log stream until the log collector deletes them. Limit counters are swept about once a minute once a user is idle, and lost on restart. |
+| `email` | Verified access token, when present | Request context only. Not written to the audit log, the limit counters or the group cache. | The request. The gateway shows it to no one today; the plan's account pages will use it for display. |
+| `groups` | Verified access token, or Tunnus userinfo | Request context; a cache keyed by the SHA-256 of the token, in memory | 60 seconds per token. |
+| Audit line | Each `invoke_capability` call | Stdout, through the JSON logger | Until the log collector deletes it. The database table and `AUDIT_RETENTION_DAYS` arrive in phase 7. |
+
+The audit line holds only the fields described in [Audit](#audit); it never holds arguments, results, tokens, email addresses, cookies or downstream messages. The gateway keeps no arguments or results anywhere. Downstream servers keep whatever their own policy says.
+
+Connected-account rows and provider tokens arrive with phases 7 to 9 and will be listed here when they do.
 
 ## Admin CLI
 
-`gateway-admin` (`src/cli.js`, installed as the `bin` of this package) talks to a running gateway over `<BASE_PATH>/admin`. It reads two environment variables:
+`gateway-admin` (`src/cli.js`, the `bin` of this package) talks to a running gateway over `<BASE_PATH>/admin`. In the container run it as `node src/cli.js <command>`. It reads two environment variables:
 
 - `GATEWAY_URL`: the gateway base URL including `BASE_PATH`, for example `https://tools.example/gateway`.
 - `GATEWAY_ADMIN_TOKEN`: the gateway's `GATEWAY_ADMIN_TOKEN`. The gateway compares it in constant time.
