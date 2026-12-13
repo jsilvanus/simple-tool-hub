@@ -6,13 +6,15 @@ import { isVisibleTo } from './filter.js';
 import { rankCapabilities } from './search.js';
 import { sanitizeTool, summaryOf } from './sanitize.js';
 import { createMemoryPinStore } from '../db/stores.js';
+import { accountProviderOf } from '../config.js';
+import { accountReadiness } from '../accounts/readiness.js';
 
 export { isVisibleTo, globMatches } from './filter.js';
 export { rankCapabilities } from './search.js';
 export { sanitizeTool, summaryOf } from './sanitize.js';
 
 /** @typedef {import('../auth/index.js').GatewayUser} GatewayUser */
-/** @typedef {'ready' | 'unavailable'} Readiness */
+/** @typedef {'ready' | 'unavailable' | 'connect_account' | 'select_account'} Readiness */
 /** @typedef {'approved' | 'changed' | 'pending'} PinStatus */
 
 /**
@@ -30,6 +32,14 @@ export { sanitizeTool, summaryOf } from './sanitize.js';
  * @property {'tool' | 'provider'} source
  * @property {Readiness} readiness
  * @property {string} [requiresAccount]  A connected-account provider id (provider items only).
+ * @property {{ provider: string, accounts: { id: string, label: string }[], reconnect: boolean }} [account]
+ *   For a capability that needs an account (a `requiresAccount` item, or a user-mode server): the provider,
+ *   the user's usable accounts for it (id and label only), and whether an account needs reconnecting.
+ */
+
+/**
+ * The user's account rows, as the readiness rules read them (see src/accounts/readiness.js).
+ * @typedef {{ id: string, providerId: string, label: string, state: string, isDefault: boolean }} AccountRow
  */
 
 /**
@@ -114,13 +124,18 @@ export function createCatalogue({
     return isAvailable(serverId) ? 'ready' : 'unavailable';
   }
 
+  const providerIds = new Set((config.providers ?? []).map((provider) => provider.id));
+
   /**
-   * A record in the public shape. A `requiresAccount` item is `unavailable` until connected accounts
-   * exist (phase 9), whatever the server's state.
-   * @param {any} record @returns {PublicCapability}
+   * A record in the public shape, with its readiness for one user. A capability that needs a connected
+   * account (a `requiresAccount` item, or a server in user mode) takes its readiness and account list from
+   * the user's accounts; without a signed-in user it is `unavailable`. Other capabilities follow their server.
+   * @param {any} record
+   * @param {{ user?: GatewayUser | null, accounts?: readonly AccountRow[] }} [who]
+   * @returns {PublicCapability}
    */
-  function toPublic(record) {
-    return {
+  function toPublic(record, { user = null, accounts = [] } = {}) {
+    const base = {
       id: record.id,
       serverId: record.serverId,
       toolName: record.toolName,
@@ -132,8 +147,21 @@ export function createCatalogue({
       schemaHash: record.schemaHash,
       discoveredAt: record.discoveredAt,
       source: record.source,
-      readiness: record.requiresAccount !== undefined ? 'unavailable' : readinessOf(record.serverId),
+    };
+    const provider = accountProviderOf(servers.get(record.serverId), record.requiresAccount);
+    if (provider === null) return { ...base, readiness: readinessOf(record.serverId) };
+    const readiness = accountReadiness({
+      providerId: provider,
+      accounts,
+      serverUp: isAvailable(record.serverId),
+      providerKnown: providerIds.has(provider),
+      signedIn: user !== null,
+    });
+    return {
+      ...base,
+      readiness: readiness.readiness,
       ...(record.requiresAccount !== undefined ? { requiresAccount: record.requiresAccount } : {}),
+      account: { provider, accounts: readiness.accounts, reconnect: readiness.reconnect },
     };
   }
 
@@ -203,15 +231,16 @@ export function createCatalogue({
   }
 
   /**
-   * Capabilities visible to a user, ordered by id.
+   * Capabilities visible to a user, ordered by id, with their readiness for that user.
    * @param {GatewayUser | null} user
+   * @param {{ accounts?: readonly AccountRow[] }} [context]  The user's account rows (see toPublic).
    * @returns {PublicCapability[]}
    */
-  function visibleCapabilities(user) {
+  function visibleCapabilities(user, context = {}) {
     return [...records.values()]
       .filter((record) => isVisible(record, user))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-      .map(toPublic);
+      .map((record) => toPublic(record, { user, accounts: context.accounts }));
   }
 
   /**
@@ -229,21 +258,23 @@ export function createCatalogue({
    * cannot tell them apart.
    * @param {GatewayUser | null} user
    * @param {string} capabilityId
+   * @param {{ accounts?: readonly AccountRow[] }} [context]
    * @returns {PublicCapability | null}
    */
-  function describe(user, capabilityId) {
+  function describe(user, capabilityId, context = {}) {
     const record = records.get(capabilityId);
-    return record && isVisible(record, user) ? toPublic(record) : null;
+    return record && isVisible(record, user) ? toPublic(record, { user, accounts: context.accounts }) : null;
   }
 
   /**
    * Keyword search over the user's visible capabilities.
    * @param {GatewayUser | null} user
    * @param {{ query: string, server?: string, limit?: number }} options
+   * @param {{ accounts?: readonly AccountRow[] }} [context]
    * @returns {{ id: string, title: string, summary: string, server: string, readiness: Readiness }[]}
    */
-  function search(user, { query, server, limit }) {
-    return rankCapabilities(visibleCapabilities(user), { query, server, limit }).map((c) => ({
+  function search(user, { query, server, limit }, context = {}) {
+    return rankCapabilities(visibleCapabilities(user, context), { query, server, limit }).map((c) => ({
       id: c.id,
       title: c.title,
       summary: summaryOf(c.description),
@@ -315,6 +346,8 @@ export function createCatalogue({
     canUse,
     describe,
     search,
+    /** Whether the server is reachable now (the same test the readiness of plain capabilities uses). */
+    isServerAvailable: (serverId) => isAvailable(serverId),
     pendingApprovals,
     approve,
   };

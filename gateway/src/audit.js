@@ -3,7 +3,7 @@
 // See docs/mcp-gateway-plan.md section 11.
 
 /**
- * @typedef {'ok' | 'tool_error' | 'denied' | 'invalid' | 'rate_limited' | 'timeout' | 'error'} AuditOutcome
+ * @typedef {'ok' | 'tool_error' | 'denied' | 'invalid' | 'rate_limited' | 'timeout' | 'error' | 'handoff' | 'select_account'} AuditOutcome
  * @typedef {{
  *   sub: string,
  *   capability: string,
@@ -35,11 +35,13 @@ export function auditInvoke(logger, event) {
 }
 
 /**
- * Connected-account lifecycle events: connect, refresh_failed, disconnect, suspend, reactivate.
- * Carries the account id and the provider id, never a label, a subject claim, a token or a provider
- * message. `sub` is the gateway user id (an identifier, never an email).
- * @typedef {'connect' | 'refresh_failed' | 'disconnect' | 'suspend' | 'reactivate'} AccountEvent
- * @typedef {{ event: AccountEvent, sub: string, accountId: string, providerId: string, errorClass?: string }} AccountAudit
+ * Connected-account lifecycle events: connect, refresh_failed, disconnect, suspend, reactivate, and the
+ * hand-off (handoff_started when a connect link is issued, handoff_completed when the connection it started
+ * completes). Carries the account id and the provider id, never a label, a subject claim, a token, a URL or
+ * a provider message. The pending connection id is the only other identifier, and only for hand-off events.
+ * `sub` is the gateway user id (an identifier, never an email).
+ * @typedef {'connect' | 'refresh_failed' | 'disconnect' | 'suspend' | 'reactivate' | 'handoff_started' | 'handoff_completed'} AccountEvent
+ * @typedef {{ event: AccountEvent, sub: string, accountId: string | null, providerId: string, errorClass?: string, pendingId?: string }} AccountAudit
  */
 
 /**
@@ -56,5 +58,6 @@ export function auditAccount(logger, event) {
     provider: event.providerId,
   };
   if (event.errorClass !== undefined) line.errorClass = event.errorClass;
+  if (event.pendingId !== undefined) line.pendingId = event.pendingId;
   logger.info(line, 'audit');
 }

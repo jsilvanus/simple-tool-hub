@@ -3,7 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateConfig } from '../src/config.js';
 
-const ENV = { PROVIDER_SECRET: 'x'.repeat(20), GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true' };
+// Providers need the account settings too (DATABASE_URL, GATEWAY_PUBLIC_URL, GATEWAY_STATE_SECRET).
+const ENV = {
+  PROVIDER_SECRET: 'x'.repeat(20), GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true',
+  DATABASE_URL: 'postgres://gw@127.0.0.1/gw', GATEWAY_PUBLIC_URL: 'https://gw.example.test', GATEWAY_STATE_SECRET: 'y'.repeat(32),
+};
 
 /** A valid discovery provider; tests spread and override it. */
 const discovery = {
@@ -125,9 +129,8 @@ test('unknown provider keys and a non-array providers value are refused', () => 
   assert.throws(() => validateConfig({ servers: [], providers: discovery }, { env: ENV }), /providers must be an array/);
 });
 
-test('user mode stays refused on servers: connected accounts are not wired to invoke yet', () => {
-  assert.throws(
-    () => validateConfig({ servers: [{ id: 's', title: 's', transport: { type: 'http', url: 'https://s.example.test/mcp' }, auth: { mode: 'user', provider: 'tunnus' } }], providers: [discovery] }, { env: ENV }),
-    /"user" is not supported yet/,
-  );
+test('user mode on a server needs AUTH_MODE=oauth, so each call has a signed-in gateway user', () => {
+  const server = { id: 's', title: 's', transport: { type: 'http', url: 'https://s.example.test/mcp' }, auth: { mode: 'user', provider: 'tunnus' } };
+  assert.throws(() => validateConfig({ servers: [server], providers: [discovery] }, { env: ENV }), /need AUTH_MODE=oauth/);
+  assert.doesNotThrow(() => validateConfig({ servers: [server], providers: [discovery] }, { env: { ...ENV, AUTH_MODE: 'oauth' } }));
 });

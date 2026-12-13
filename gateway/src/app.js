@@ -6,7 +6,7 @@ import express from 'express';
 import pino from 'pino';
 import { pinoHttp } from 'pino-http';
 import client from 'prom-client';
-import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
+import { createMcpHandler, createRequestStateCodec, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createOAuthGate, getUser } from './auth/index.js';
 import { createCatalogue } from './catalogue/index.js';
@@ -17,8 +17,21 @@ import { createUserLimiter } from './limits.js';
 import { createAccountRouter } from './account/index.js';
 import { createCipher, parseKeyRing } from './accounts/crypto.js';
 import { createConnectedAccounts } from './accounts/service.js';
+import { createHandoff } from './accounts/handoff.js';
+import { hasDirectServers } from './catalogue/direct.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
+
+/**
+ * GATEWAY_LEGACY_URL_ELICITATION: `true` sends 2025-11-25 clients the -32042 URL-elicitation error for a
+ * hand-off. Unset or `false` (the default) gives them an ordinary result. See src/accounts/responses.js.
+ * @param {string | undefined} raw
+ */
+export function parseLegacyUrlElicitation(raw) {
+  if (raw === undefined || raw === '' || raw === 'false') return false;
+  if (raw === 'true') return true;
+  throw new Error('Invalid gateway config: GATEWAY_LEGACY_URL_ELICITATION must be true or false');
+}
 
 /** Normalise a base path: '' for root, otherwise '/x/y'. Same rules as the Tool Hub portal. */
 export function normalizeBasePath(value) {
@@ -76,9 +89,11 @@ export function createApp({
     isAvailable: (serverId) => Boolean(manager?.getTools(serverId)?.available),
   });
   const adminToken = env.GATEWAY_ADMIN_TOKEN || '';
+  const legacyUrlElicitation = parseLegacyUrlElicitation(env.GATEWAY_LEGACY_URL_ELICITATION);
   // Connected accounts (phase 8): only with providers configured. Everything they need is checked here,
   // so a missing setting stops the process at startup rather than failing on the first connect.
   let connections = null;
+  let handoff = null;
   if (config.providers.length > 0) {
     if (!db) throw new Error('providers need DATABASE_URL: connected accounts are stored in the database');
     if (!env.GATEWAY_TOKEN_KEYS) throw new Error('providers need GATEWAY_TOKEN_KEYS (see gateway/README.md, "Connected accounts")');
@@ -92,8 +107,20 @@ export function createApp({
     } catch {
       throw new Error('OIDC_REDIRECT_URI is not a valid URL');
     }
+    if (!env.GATEWAY_PUBLIC_URL) throw new Error('connected accounts need GATEWAY_PUBLIC_URL');
+    const publicBase = env.GATEWAY_PUBLIC_URL.replace(/\/+$/, '');
     connections = createConnectedAccounts({ db, providers: config.providers, cipher, env, publicOrigin, basePath, logger });
+    handoff = createHandoff({ db, connections, publicBase });
   }
+  if (config.servers.some((server) => server.auth.mode === 'user') && !connections) {
+    throw new Error('servers with auth mode "user" need connected accounts (providers and DATABASE_URL)');
+  }
+  // The requestState codec (docs/mcp-gateway-plan.md protocol baseline): signed, not encrypted, and it carries
+  // only the pending connection id and the capability id. Without a secret, 2026 hand-offs carry no requestState.
+  const codec = env.GATEWAY_STATE_SECRET
+    ? createRequestStateCodec({ key: env.GATEWAY_STATE_SECRET, ttlSeconds: 600 })
+    : null;
+  const accountTools = { connections, handoff, codec, legacyUrlElicitation };
   // Built once per app, not per MCP server instance: the per-user limits must be shared across requests.
   const invoker = createInvoker({
     catalogue,
@@ -102,11 +129,12 @@ export function createApp({
     logger,
     limiter: createUserLimiter(parseInvokeLimits(env)),
     auditStore: db?.audit,
+    connections,
+    handoff,
   });
 
   const app = express();
   app.disable('x-powered-by');
-  // Phase 9 reads connected accounts (getAccessToken) through this.
   if (connections) app.locals.connectedAccounts = connections;
   app.set('trust proxy', true);
   app.use(pinoHttp({
@@ -139,14 +167,21 @@ export function createApp({
   };
   // A fresh server per request, so the tool list can depend on the caller. The caller's user comes
   // from the transport's authInfo (set by the auth gate); without AUTH_MODE=oauth there is no user.
-  const mcpHandler = createMcpHandler((ctx) => {
+  const mcpHandler = createMcpHandler(async (ctx) => {
+    const user = getUser({ authInfo: ctx.authInfo });
     const server = new McpServer(
       { name: 'toolhub-gateway', version: PKG.version },
-      { cacheHints: TOOLS_LIST_CACHE_HINT },
+      {
+        cacheHints: TOOLS_LIST_CACHE_HINT,
+        // The SDK checks the requestState of a retried call with this before the handler runs.
+        ...(codec ? { requestState: { verify: codec.verify } } : {}),
+      },
     );
-    registerCapabilityTools(server, { catalogue, invoker });
+    registerCapabilityTools(server, { catalogue, invoker, accounts: accountTools });
+    // Direct tools have no account argument, but their readiness and account choice need the user's accounts.
+    const accountRows = connections && user && hasDirectServers(config) ? await connections.listForUser(user.sub) : [];
     registerDirectTools(server, {
-      catalogue, invoker, config, user: getUser({ authInfo: ctx.authInfo }), onSkip,
+      catalogue, invoker, config, user, accounts: accountTools, accountRows, onSkip,
     });
     configureServer?.(server);
     return server;
@@ -183,7 +218,7 @@ export function createApp({
   }
   // Browser login and account pages: only with DATABASE_URL and the browser-login settings.
   const account = createAccountRouter({
-    env, basePath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0, connections,
+    env, basePath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0, connections, handoff,
   });
   if (account) r.use(account);
   if (gate) {

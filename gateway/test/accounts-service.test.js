@@ -18,7 +18,10 @@ const keyOf = (byte) => Buffer.alloc(32, byte).toString('base64');
 /** Provider, config, cipher and service over the given database. */
 async function setup(db, { ring = `k1:${keyOf(1)}`, extraProvider = {} } = {}) {
   const provider = await startFakeProvider({ clientId: CLIENT_ID, clientSecret: SECRET });
-  const env = { PROVIDER_SECRET: SECRET, GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true' };
+  const env = {
+    PROVIDER_SECRET: SECRET, GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true',
+    DATABASE_URL: 'postgres://unused.example.test/gw', GATEWAY_PUBLIC_URL: 'https://gw.example.test', GATEWAY_STATE_SECRET: 'z'.repeat(40),
+  };
   const providers = validateConfig({
     servers: [],
     providers: [{

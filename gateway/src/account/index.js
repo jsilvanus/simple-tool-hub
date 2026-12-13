@@ -10,7 +10,7 @@ import { cookie, derive, matchesDerived, parseCookies, sign, verify } from '../a
 import { newSessionId } from '../db/stores.js';
 import { AccountError } from '../accounts/errors.js';
 import { browserLoginConfig } from './config.js';
-import { PAGE_HEADERS, accountPage, accountPageHeaders, messagePage, signedOutPage } from './pages.js';
+import { PAGE_HEADERS, accountPage, accountPageHeaders, connectConfirmPage, messagePage, signedOutPage } from './pages.js';
 
 export const SESSION_COOKIE = 'gw_session';
 export const LOGIN_COOKIE = 'gw_login';
@@ -27,11 +27,12 @@ const LOGIN_TTL_SECONDS = 600;
  *   logger: { info: Function, warn: Function, error: Function },
  *   forgetSubject: (sub: string) => number,
  *   connections?: ReturnType<typeof import('../accounts/service.js').createConnectedAccounts> | null,
+ *   handoff?: ReturnType<typeof import('../accounts/handoff.js').createHandoff> | null,
  *   now?: () => number,
  * }} deps
  * @returns {import('express').Router | null}
  */
-export function createAccountRouter({ env, basePath, db, logger, forgetSubject, connections = null, now = () => Date.now() }) {
+export function createAccountRouter({ env, basePath, db, logger, forgetSubject, connections = null, handoff = null, now = () => Date.now() }) {
   const config = browserLoginConfig(env, { basePath, hasDatabase: Boolean(db), logger });
   if (!config || !db) {
     if (connections) throw new Error('connected accounts need the browser login settings (SESSION_SECRET, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI)');
@@ -71,6 +72,22 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     res.status(status).type('html').send(messagePage({ title, text, basePath }));
   };
 
+  /** A connect link that cannot be used: the answer depends on why (see handoff.inspect). */
+  const sendLinkState = (res, status) => {
+    if (status === 'other_user') {
+      return sendMessage(res, 403, { title: 'Not your link', text: 'This connect link was made for another gateway user. Sign in as the user who asked for it.' });
+    }
+    if (status === 'gone') {
+      return sendMessage(res, 410, { title: 'Link no longer valid', text: 'This connect link has expired or was already used. Ask your AI client to start again.' });
+    }
+    return sendMessage(res, 404, { title: 'Not found', text: 'This connect link is not valid.' });
+  };
+
+  /** Where sign-in may send the browser next: a connect link of this gateway, and nothing else. */
+  const connectNextRe = new RegExp(`^${basePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/account/connect/[a-z0-9-]+\\?pending=[0-9a-fA-F-]{36}$`);
+  /** @param {unknown} value */
+  const isConnectNext = (value) => typeof value === 'string' && connectNextRe.test(value);
+
   r.get('/account', async (req, res) => {
     const session = await currentSession(req);
     if (!session) {
@@ -96,6 +113,35 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
   // Connected accounts. Each POST needs a signed-in session and the page's CSRF token.
   const form = express.urlencoded({ extended: false, limit: '4kb' });
 
+  // A connect link from the hand-off (GET shows it, POST confirms it). The link is single use and only the user
+  // it was made for can open it: a signed-in user with another sub gets 403 and nothing is claimed.
+  r.get('/account/connect/:provider', async (req, res) => {
+    const providerId = req.params.provider;
+    const pendingId = typeof req.query.pending === 'string' ? req.query.pending : '';
+    if (!handoff || !connections || !connections.hasProvider(providerId) || pendingId === '') {
+      return sendMessage(res, 404, { title: 'Not found', text: 'This connect link is not valid.' });
+    }
+    const session = await currentSession(req);
+    if (!session) {
+      const next = `${basePath}/account/connect/${providerId}?pending=${pendingId}`;
+      res.type('html').send(signedOutPage({ basePath, next: isConnectNext(next) ? next : null }));
+      return;
+    }
+    const state = await handoff.inspect(pendingId, { sub: session.sub, providerId });
+    if (state.status !== 'open') return sendLinkState(res, state.status);
+    const providerTitle = connections.providerList().find((p) => p.id === providerId)?.title ?? providerId;
+    res.set(accountPageHeaders(await connections.formOrigins()));
+    res.type('html').send(connectConfirmPage({
+      basePath,
+      providerId,
+      providerTitle,
+      pendingId,
+      csrf: derive(secret, 'csrf', session.sid),
+      email: session.email,
+      expiresAt: state.expiresAt,
+    }));
+  });
+
   r.post('/account/connect/:provider', form, async (req, res) => {
     const session = await currentSession(req);
     if (!session) return sendMessage(res, 401, { title: 'Sign in first', text: 'Sign in to the gateway, then try again.' });
@@ -105,8 +151,17 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     if (!connections || !connections.hasProvider(req.params.provider)) {
       return sendMessage(res, 404, { title: 'Unknown service', text: 'That service cannot be connected.' });
     }
+    let pendingId = null;
+    if (req.body?.pending !== undefined) {
+      if (typeof req.body.pending !== 'string' || !handoff) return sendLinkState(res, 'not_found');
+      pendingId = req.body.pending;
+      const claim = await handoff.claim(pendingId, { sub: session.sub, providerId: req.params.provider });
+      if (claim.status !== 'claimed') return sendLinkState(res, claim.status);
+    }
     try {
-      const { url } = await connections.beginConnect({ sub: session.sub, sessionId: session.sid, providerId: req.params.provider });
+      const { url } = await connections.beginConnect({
+        sub: session.sub, sessionId: session.sid, providerId: req.params.provider, pendingId,
+      });
       res.redirect(303, url);
     } catch (err) {
       if (err instanceof AccountError && err.code === 'provider_unavailable') {
@@ -127,10 +182,19 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     const currentUrl = new URL(connections.redirectUriFor(providerId));
     currentUrl.search = new URL(req.originalUrl, 'http://placeholder').search;
     try {
-      const { accountId, reconnected } = await connections.completeConnect({
+      const { accountId, reconnected, pendingId } = await connections.completeConnect({
         sub: session.sub, sessionId: session.sid, providerId, currentUrl,
       });
-      logger.info({ providerId, accountId, reconnected }, 'connected account saved');
+      logger.info({ providerId, accountId, reconnected, handoff: pendingId !== null }, 'connected account saved');
+      if (pendingId) {
+        // Connected for an AI client's request: the client calls again, and finds the account.
+        res.type('html').send(messagePage({
+          title: 'Account connected',
+          text: 'The account is connected. Return to your AI client and call the capability again.',
+          basePath,
+        }));
+        return;
+      }
       res.redirect(`${basePath}/account`);
     } catch (err) {
       if (err instanceof AccountError) {
@@ -180,8 +244,12 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     res.redirect(303, `${basePath}/account`);
   });
 
-  r.get('/auth/login', async (_req, res) => {
-    const flow = { purpose: 'login', state: randomState(), nonce: randomNonce(), codeVerifier: randomCodeVerifier() };
+  r.get('/auth/login', async (req, res) => {
+    // A connect link sends the browser through sign-in and back to the link (`next`, validated, signed in the cookie).
+    const next = isConnectNext(req.query.next) ? req.query.next : null;
+    const flow = {
+      purpose: 'login', state: randomState(), nonce: randomNonce(), codeVerifier: randomCodeVerifier(), ...(next ? { next } : {}),
+    };
     const url = await oidc.authorizationUrl(flow);
     res.append('Set-Cookie', cookie(LOGIN_COOKIE, sign(flow, secret, LOGIN_TTL_SECONDS), { ...cookieOpts, maxAge: LOGIN_TTL_SECONDS }));
     res.redirect(url);
@@ -221,7 +289,7 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     if (connections) await connections.reactivateSubject(claims.sub);
     res.append('Set-Cookie', cookie(SESSION_COOKIE, sign({ purpose: 'session', sid }, secret, SESSION_TTL_SECONDS), { ...cookieOpts, maxAge: SESSION_TTL_SECONDS }));
     logger.info('browser sign-in');
-    res.redirect(`${basePath}/account`);
+    res.redirect(isConnectNext(flow.next) ? flow.next : `${basePath}/account`);
   });
 
   r.post('/auth/logout', express.urlencoded({ extended: false, limit: '4kb' }), async (req, res) => {

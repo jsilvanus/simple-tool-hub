@@ -2,7 +2,8 @@
 // invoke_capability. All filter by the caller's user (getUser(ctx), null when unauthenticated).
 import { z } from 'zod';
 import { getUser } from '../auth/index.js';
-import { notFound } from '../invoke.js';
+import { notFound, toolError } from '../invoke.js';
+import { deliveryOf, handoffAnswer, selectAnswer } from '../accounts/responses.js';
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT } from './search.js';
 import { directTools, hasDirectServers, TOOLS_LIST_TTL_MS } from './direct.js';
 
@@ -14,12 +15,40 @@ export const TOOLS_LIST_CACHE_HINT = Object.freeze({
 });
 
 /**
- * Runs one invoke through the invoke engine, with the caller's progress and cancellation. Shared
- * by invoke_capability and the direct tools, so both take the same path.
- * @param {ReturnType<typeof import('../invoke.js').createInvoker>} invoker
- * @param {{ user: import('../auth/index.js').GatewayUser | null, capabilityId: string, args: Record<string, unknown> | undefined, ctx: any }} call
+ * The account services the tools need: the connected accounts, the hand-off, the requestState codec
+ * (null when GATEWAY_STATE_SECRET is unset) and the 2025 URL-elicitation switch. Null without accounts.
+ * @typedef {{
+ *   connections: ReturnType<typeof import('../accounts/service.js').createConnectedAccounts> | null,
+ *   handoff: ReturnType<typeof import('../accounts/handoff.js').createHandoff> | null,
+ *   codec: { mint(payload: object, ctx?: any): Promise<string>, verify(state: string, ctx: any): Promise<unknown> } | null,
+ *   legacyUrlElicitation: boolean,
+ * }} AccountTools
  */
-export function invokeFromContext(invoker, { user, capabilityId, args, ctx }) {
+
+/** @param {AccountTools | null | undefined} accounts @param {import('../auth/index.js').GatewayUser | null} user */
+async function accountRowsOf(accounts, user) {
+  if (!user || !accounts?.connections) return [];
+  return accounts.connections.listForUser(user.sub);
+}
+
+/** The decoded requestState of a retry, when it has the shape the gateway mints. Otherwise undefined. */
+function handoffStateOf(ctx) {
+  const state = /** @type {any} */ (ctx.mcpReq.requestState?.());
+  if (state && typeof state === 'object' && typeof state.pending === 'string' && typeof state.capability === 'string') {
+    return { pending: state.pending, capability: state.capability };
+  }
+  return undefined;
+}
+
+/**
+ * Runs one invoke through the invoke engine, with the caller's progress and cancellation. Shared
+ * by invoke_capability and the direct tools, so both take the same path. An account outcome (a
+ * connect link or a choice of accounts) is turned into the answer the client type gets.
+ * @param {ReturnType<typeof import('../invoke.js').createInvoker>} invoker
+ * @param {{ user: import('../auth/index.js').GatewayUser | null, capabilityId: string, args: Record<string, unknown> | undefined,
+ *   account?: string, ctx: any, accounts?: AccountTools | null, direct?: boolean }} call
+ */
+export async function invokeFromContext(invoker, { user, capabilityId, args, account, ctx, accounts = null, direct = false }) {
   const meta = /** @type {any} */ (ctx.mcpReq)._meta;
   const progressToken = meta?.progressToken;
   // Downstream progress is forwarded to the caller under the caller's own progress token.
@@ -31,13 +60,28 @@ export function invokeFromContext(invoker, { user, capabilityId, args, ctx }) {
         params: { progressToken, progress: progress.progress, total: progress.total, message: progress.message },
       }).catch(() => {});
     };
-  return invoker.invoke({
+  // The client answered the connect prompt with a refusal: the call ends here, with a fixed code.
+  const answer = /** @type {any} */ (ctx.mcpReq.inputResponses?.connect)?.action;
+  if (answer === 'decline' || answer === 'cancel') {
+    return toolError('account_required', 'the account was not connected');
+  }
+  const done = await invoker.invoke({
     user,
     capabilityId,
     arguments: args,
+    account,
+    handoffState: accounts?.handoff ? handoffStateOf(ctx) : undefined,
     signal: ctx.mcpReq.signal,
     onprogress,
   });
+  // The invoke result is a tool result or one of the two hand-off outcomes, told apart by these keys.
+  const outcome = /** @type {{ handoff?: Parameters<typeof handoffAnswer>[0] & { capabilityId: string }, selectAccount?: Parameters<typeof selectAnswer>[0] }} */ (done);
+  if (outcome.handoff) {
+    const delivery = deliveryOf(ctx.mcpReq, { legacyUrlElicitation: accounts?.legacyUrlElicitation ?? false });
+    return handoffAnswer(outcome.handoff, { delivery, capabilityId: outcome.handoff.capabilityId, codec: accounts?.codec ?? null });
+  }
+  if (outcome.selectAccount) return selectAnswer(outcome.selectAccount, { direct });
+  return /** @type {any} */ (done);
 }
 
 /**
@@ -70,12 +114,14 @@ export function passThroughSchema(jsonSchema) {
  *   invoker: ReturnType<typeof import('../invoke.js').createInvoker>,
  *   config: Readonly<import('../config.js').GatewayConfig>,
  *   user: import('../auth/index.js').GatewayUser | null,
+ *   accounts?: AccountTools | null,
+ *   accountRows?: readonly import('../accounts/readiness.js').AccountRow[],
  *   onSkip?: (skip: { capability: string, name: string, reason: string }) => void,
  * }} deps
  */
-export function registerDirectTools(server, { catalogue, invoker, config, user, onSkip }) {
+export function registerDirectTools(server, { catalogue, invoker, config, user, accounts = null, accountRows = [], onSkip }) {
   if (!hasDirectServers(config)) return 0;
-  const entries = directTools(catalogue.visibleCapabilities(user), { config, onSkip });
+  const entries = directTools(catalogue.visibleCapabilities(user, { accounts: accountRows }), { config, onSkip });
   for (const { name, capability } of entries) {
     server.registerTool(name, {
       title: capability.title,
@@ -88,6 +134,8 @@ export function registerDirectTools(server, { catalogue, invoker, config, user, 
       capabilityId: capability.id,
       args,
       ctx,
+      accounts,
+      direct: true,
     }));
   }
   return entries.length;
@@ -95,12 +143,12 @@ export function registerDirectTools(server, { catalogue, invoker, config, user, 
 
 /**
  * @param {import('@modelcontextprotocol/server').McpServer} server
- * @param {{ catalogue: import('./index.js').Catalogue, invoker?: ReturnType<typeof import('../invoke.js').createInvoker> }} deps
+ * @param {{ catalogue: import('./index.js').Catalogue, invoker?: ReturnType<typeof import('../invoke.js').createInvoker>, accounts?: AccountTools | null }} deps
  */
-export function registerCapabilityTools(server, { catalogue, invoker }) {
+export function registerCapabilityTools(server, { catalogue, invoker, accounts = null }) {
   server.registerTool('search_capabilities', {
     title: 'Search capabilities',
-    description: 'Find capabilities you may use by keyword. Returns ids, titles and one-line summaries. Use describe_capability for the full input schema.',
+    description: 'Find capabilities you may use by keyword. Returns ids, titles, one-line summaries and readiness (ready, connect_account, select_account or unavailable). Use describe_capability for the full input schema.',
     inputSchema: z.object({
       query: z.string().max(200).describe('Words to look for in the id, title and description. Empty lists everything.'),
       server: z.string().max(64).optional().describe('Only capabilities from this server id.'),
@@ -109,7 +157,8 @@ export function registerCapabilityTools(server, { catalogue, invoker }) {
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args, ctx) => {
-    const items = catalogue.search(getUser(ctx), args);
+    const user = getUser(ctx);
+    const items = catalogue.search(user, args, { accounts: await accountRowsOf(accounts, user) });
     const text = items.length === 0
       ? 'No matching capabilities.'
       : items.map((item) => `${item.id} (${item.readiness}): ${item.title}. ${item.summary}`).join('\n');
@@ -118,14 +167,15 @@ export function registerCapabilityTools(server, { catalogue, invoker }) {
 
   server.registerTool('describe_capability', {
     title: 'Describe capability',
-    description: 'Full description, input schema, output schema and annotations of one capability you may use.',
+    description: 'Full description, input schema, output schema, annotations and readiness of one capability you may use. For a capability that needs a connected account, also the usable accounts (id and label).',
     inputSchema: z.object({
       id: z.string().min(1).max(128),
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ id }, ctx) => {
     // Hidden and unknown ids get the same answer, so the caller cannot probe for hidden tools.
-    const capability = catalogue.describe(getUser(ctx), id);
+    const user = getUser(ctx);
+    const capability = catalogue.describe(user, id, { accounts: await accountRowsOf(accounts, user) });
     if (!capability) return notFound();
     return {
       content: [{ type: 'text', text: JSON.stringify(capability, null, 2) }],
@@ -136,18 +186,22 @@ export function registerCapabilityTools(server, { catalogue, invoker }) {
   if (invoker) {
     server.registerTool('invoke_capability', {
       title: 'Invoke capability',
-      description: 'Call a capability you may use with arguments matching its input schema (see describe_capability). Returns the downstream result: content, structuredContent and isError. Failures come back as tool errors with a code: timeout, unavailable, downstream_error, invalid_arguments, rate_limited, not_found, account_required or forbidden.',
+      description: 'Call a capability you may use with arguments matching its input schema (see describe_capability). Returns the downstream result: content, structuredContent and isError. For a capability that needs a connected account, pass account (an account id from describe_capability) when the user has several; if no account is connected, the result has status connect_account and a link for the user to open. Failures come back as tool errors with a code: timeout, unavailable, downstream_error, invalid_arguments, rate_limited, not_found, account_required or forbidden.',
       inputSchema: z.object({
         id: z.string().min(1).max(128),
         arguments: z.record(z.string().max(128), z.unknown()).optional()
           .describe('Arguments for the capability, matching its input schema. Omit for a capability with no required input.'),
+        account: z.string().min(1).max(64).optional()
+          .describe('The id of the connected account to use, for a capability that needs an account. Omit to use the default.'),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-    }, async ({ id, arguments: args }, ctx) => invokeFromContext(invoker, {
+    }, async ({ id, arguments: args, account }, ctx) => invokeFromContext(invoker, {
       user: getUser(ctx),
       capabilityId: id,
       args,
+      account,
       ctx,
+      accounts,
     }));
   }
 }

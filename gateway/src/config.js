@@ -10,7 +10,9 @@ import { pathToFileURL } from 'node:url';
  * @typedef {{ mode: 'none' }
  *   | { mode: 'header', name: string, valueEnv: string }
  *   | { mode: 'client_credentials', tokenUrl: string | null, issuer: string | null, clientId: string,
- *       clientSecretEnv: string, resource: string | null, scope: string | null }} ServerAuth
+ *       clientSecretEnv: string, resource: string | null, scope: string | null }
+ *   | { mode: 'user', provider: string }} ServerAuth
+ *   (`user`: each call carries the signed-in user's connected account for `provider`)
  * @typedef {{ allow: string[], deny: string[], groups: Record<string, string[]> }} ToolFilter
  * @typedef {{ readOnly: boolean, allowDestructive: boolean }} ServerPolicy
  * @typedef {{ timeoutMs: number, maxResultBytes: number }} ServerLimits
@@ -170,7 +172,6 @@ function requireEnvRef(name, where, env) {
 function normalizeAuth(raw, where, env) {
   if (raw === undefined) return { mode: 'none' };
   requireObject(raw, where);
-  if (raw.mode === 'user') fail(`${where}.mode "user" is not supported yet`);
   switch (raw.mode) {
     case 'none':
       checkKeys(raw, ['mode'], where);
@@ -196,8 +197,14 @@ function normalizeAuth(raw, where, env) {
         scope: optionalString(raw.scope, `${where}.scope`),
       };
     }
+    case 'user': {
+      checkKeys(raw, ['mode', 'provider'], where);
+      const provider = requireString(raw.provider, `${where}.provider`);
+      if (!ID_RE.test(provider)) fail(`${where}.provider must match ^[a-z0-9-]+$`);
+      return { mode: 'user', provider };
+    }
     default:
-      fail(`${where}.mode must be one of none, header, client_credentials`);
+      fail(`${where}.mode must be one of none, header, client_credentials, user`);
   }
 }
 
@@ -383,6 +390,73 @@ function deepFreeze(value) {
 }
 
 /**
+ * Connected accounts and the hand-off need settings beyond the file: the database, the OAuth identity of the
+ * MCP caller, the public URL of the gateway (the connect links) and the requestState secret. Checked here,
+ * so a missing setting stops the process before anything listens. Names only in messages, never values.
+ * @param {ServerConfig[]} servers
+ * @param {Set<string>} providerIds
+ * @param {boolean} hasProviders
+ * @param {NodeJS.ProcessEnv} env
+ */
+function checkAccountSettings(servers, providerIds, hasProviders, env) {
+  const userServers = servers.filter((server) => server.auth.mode === 'user');
+  for (const server of servers) {
+    if (server.auth.mode !== 'user') continue;
+    if (!providerIds.has(server.auth.provider)) {
+      fail(`servers[${server.id}].auth.provider names "${server.auth.provider}", which is not a configured provider`);
+    }
+  }
+  if (userServers.length === 0 && !hasProviders) return;
+  const what = userServers.length > 0 ? 'servers with auth mode "user"' : 'providers';
+  if (!env.DATABASE_URL) fail(`${what} need DATABASE_URL: connected accounts are stored in the database`);
+  if (userServers.length > 0 && env.AUTH_MODE !== 'oauth') {
+    fail('servers with auth mode "user" need AUTH_MODE=oauth, so that each call has a signed-in gateway user');
+  }
+  if (!env.GATEWAY_PUBLIC_URL) fail('connected accounts need GATEWAY_PUBLIC_URL (the public URL of the gateway, with BASE_PATH)');
+  checkPublicUrl(env.GATEWAY_PUBLIC_URL, env);
+  if (!env.GATEWAY_STATE_SECRET || env.GATEWAY_STATE_SECRET.length < 32) {
+    fail('connected accounts need GATEWAY_STATE_SECRET, at least 32 characters');
+  }
+}
+
+/**
+ * GATEWAY_PUBLIC_URL: the gateway's public base URL. Its path must be BASE_PATH (the same rule as the
+ * other public URLs), with no query or fragment.
+ * @param {string} value
+ * @param {NodeJS.ProcessEnv} env
+ */
+function checkPublicUrl(value, env) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    fail('GATEWAY_PUBLIC_URL is not a valid URL');
+  }
+  if (url.username || url.password) fail('GATEWAY_PUBLIC_URL must not contain credentials');
+  if (url.search || url.hash) fail('GATEWAY_PUBLIC_URL must not have a query or fragment');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && env.GATEWAY_ALLOW_INSECURE_DOWNSTREAM === 'true' && isPrivateHost(url.hostname))) {
+    fail('GATEWAY_PUBLIC_URL must use https');
+  }
+  const basePath = String(env.BASE_PATH ?? '').trim().replace(/^\/+|\/+$/g, '');
+  const expected = basePath ? `/${basePath}` : '';
+  if (url.pathname.replace(/\/+$/, '') !== expected) {
+    fail(`GATEWAY_PUBLIC_URL path must be ${expected || '/'} (BASE_PATH)`);
+  }
+}
+
+/**
+ * The connected-account provider that a capability needs, or null. A `requiresAccount` item names its
+ * provider; otherwise a server in `user` mode uses its own provider.
+ * @param {Pick<ServerConfig, 'auth'>} server
+ * @param {string | undefined} requiresAccount
+ * @returns {string | null}
+ */
+export function accountProviderOf(server, requiresAccount) {
+  if (requiresAccount !== undefined) return requiresAccount;
+  return server.auth.mode === 'user' ? server.auth.provider : null;
+}
+
+/**
  * Validate a raw config object, fill defaults and return a frozen normalized config.
  * Throws on the first problem found.
  * @param {any} raw
@@ -408,6 +482,7 @@ export function validateConfig(raw, { env = process.env } = {}) {
     providerIds.add(normalized.id);
     return normalized;
   });
+  checkAccountSettings(servers, providerIds, providers.length > 0, env);
   return deepFreeze({
     servers,
     exposeTools: exposeMode(raw.exposeTools, 'exposeTools') ?? 'generic',

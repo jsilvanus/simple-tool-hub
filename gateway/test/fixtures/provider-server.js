@@ -13,6 +13,8 @@
  * - `pageSize`: items per cp_list page (default 4).
  * - `items`: the initial items (default PROVIDER_ITEMS). `handle.setItems()` replaces them later.
  * - `badPage`: `'no-items'` or `'wrong-version'` makes every cp_list return a malformed page.
+ * - `accountUserinfo`: the userinfo URL of a provider. When set, cp_invoke of `loans.history` checks the caller's
+ *   bearer there and answers with the subject, instead of account_required; without a valid bearer it still refuses.
  *
  * The handle exposes `url`, `port`, `requests` (HTTP method and Authorization per request),
  * `invocations` (the `{ id, arguments }` each cp_invoke received), `listCalls` (the cursor of each
@@ -97,7 +99,7 @@ function pageOf(items, cursor, pageSize) {
 
 /**
  * @param {any} config
- * @param {{ invocations: object[], listCalls: (string | null)[] }} log
+ * @param {{ invocations: object[], listCalls: (string | null)[], authorization?: string }} log
  */
 function buildServer(config, log) {
   const capabilities = config.declare === null
@@ -150,6 +152,14 @@ function buildServer(config, log) {
     if (!item) {
       return { isError: true, content: [{ type: 'text', text: 'unknown' }], structuredContent: { error: 'unknown_capability' } };
     }
+    if (id === 'loans.history' && config.accountUserinfo) {
+      // The caller's own bearer, as the gateway sends it for a requiresAccount item.
+      const token = (log.authorization ?? '').replace(/^Bearer /, '');
+      const info = token ? await fetch(config.accountUserinfo, { headers: { authorization: `Bearer ${token}` } }) : null;
+      if (!info?.ok) return { isError: true, content: [{ type: 'text', text: 'link a library account' }], structuredContent: { error: 'account_required' } };
+      const { sub } = await info.json();
+      return { content: [{ type: 'text', text: `subject ${sub}` }], structuredContent: { sub } };
+    }
     if (id === 'loans.history') {
       return { isError: true, content: [{ type: 'text', text: 'link a library account' }], structuredContent: { error: 'account_required' } };
     }
@@ -180,6 +190,10 @@ function buildServer(config, log) {
  *   badPage?: 'no-items' | 'wrong-version' | null,
  * }} [options]
  */
+/**
+ * @param {{ port?: number, declare?: number | null, contract?: boolean, pageSize?: number, items?: object[],
+ *   badPage?: 'no-items' | 'wrong-version' | null, accountUserinfo?: string | null }} [options]
+ */
 export function startProviderServer({
   port = 0,
   declare = 1,
@@ -187,9 +201,10 @@ export function startProviderServer({
   pageSize = 4,
   items = PROVIDER_ITEMS,
   badPage = null,
+  accountUserinfo = null,
 } = {}) {
-  const config = { declare, contract, pageSize, items: [...items], badPage };
-  const log = { invocations: [], listCalls: [] };
+  const config = { declare, contract, pageSize, items: [...items], badPage, accountUserinfo };
+  const log = { invocations: [], listCalls: [], authorization: /** @type {string | undefined} */ (undefined) };
   const requests = [];
   const handler = createMcpHandler(() => buildServer(config, log), {
     legacy: 'stateless',
@@ -200,6 +215,7 @@ export function startProviderServer({
 
   const server = http.createServer((req, res) => {
     requests.push({ method: req.method, authorization: req.headers.authorization });
+    log.authorization = req.headers.authorization;
     mcpNode(req, res).catch(() => {
       if (!res.headersSent) res.writeHead(500).end();
     });

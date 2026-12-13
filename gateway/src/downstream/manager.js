@@ -595,5 +595,81 @@ export function createDownstreamManager({
         { signal, onprogress, timeout: state.server.limits.timeoutMs },
       );
     },
+
+    /**
+     * Calls a tool, or a provider item through `cp_invoke`, with one user's access token (user mode, and
+     * `requiresAccount` items). A fresh client is made for the call and closed after it: the credential
+     * differs per user, so no shared client carries it. The server's own auth header is not sent.
+     *
+     * A 401 from the downstream server makes one forced refresh (`refresh`, given the rejected token, returns
+     * the new one) and one retry. Errors from `refresh` (for example reauthorization_required) propagate
+     * unchanged, so the caller can hand off.
+     *
+     * @param {string} serverId
+     * @param {{
+     *   kind: 'tool' | 'provider',
+     *   name: string,
+     *   args: Record<string, unknown> | undefined,
+     *   token: string,
+     *   refresh: (rejectedToken: string) => Promise<string>,
+     *   signal?: AbortSignal,
+     *   onprogress?: (progress: { progress: number, total?: number, message?: string }) => void,
+     * }} call
+     */
+    async callAsUser(serverId, { kind, name, args, token, refresh, signal, onprogress }) {
+      const state = mustState(serverId);
+      if (stopped || !state.server.enabled) throw new DownstreamUnavailableError(serverId);
+      if (kind === 'provider' && (typeof name !== 'string' || !state.providerItems.some((item) => item.name === name))) {
+        throw new Error(`unknown provider item "${String(name).slice(0, 100)}" on server "${serverId}"`);
+      }
+      if (kind === 'tool' && (typeof name !== 'string' || !state.tools.some((tool) => tool.name === name))) {
+        throw new Error(`unknown tool "${String(name).slice(0, 100)}" on server "${serverId}"`);
+      }
+      const timeoutMs = state.server.limits.timeoutMs;
+      let bearer = token;
+      for (let attempt = 1; ; attempt += 1) {
+        const seen = { unauthorized: false };
+        const client = new Client({ name: 'toolhub-gateway', version: PKG.version }, {
+          versionNegotiation: { mode: 'auto', probe: { timeoutMs } },
+        });
+        const transport = new StreamableHTTPClientTransport(new URL(state.server.transport.url), {
+          fetch: bearerFetch(() => bearer, seen, fetchImpl),
+        });
+        try {
+          await client.connect(transport, {
+            timeout: timeoutMs,
+            ...(state.verdict ? { prior: state.verdict } : {}),
+          });
+          const request = kind === 'provider'
+            ? { name: 'cp_invoke', arguments: { id: name, arguments: args ?? {} } }
+            : { name, arguments: args ?? {} };
+          return await client.callTool(request, { signal, onprogress, timeout: timeoutMs });
+        } catch (err) {
+          if (seen.unauthorized && attempt === 1) {
+            bearer = await refresh(bearer);
+            continue;
+          }
+          throw err;
+        } finally {
+          await client.close().catch(() => {});
+        }
+      }
+    },
+  };
+}
+
+/**
+ * A fetch that sets the bearer token on every request and notes a 401 answer, so the caller can refresh.
+ * @param {() => string} getToken
+ * @param {{ unauthorized: boolean }} seen
+ * @param {typeof fetch} fetchImpl
+ */
+function bearerFetch(getToken, seen, fetchImpl) {
+  return async (input, init = {}) => {
+    const headers = new Headers(init.headers);
+    headers.set('authorization', `Bearer ${getToken()}`);
+    const res = await fetchImpl(input, { ...init, headers });
+    if (res.status === 401) seen.unauthorized = true;
+    return res;
   };
 }

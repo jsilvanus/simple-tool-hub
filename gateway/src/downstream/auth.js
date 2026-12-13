@@ -38,6 +38,9 @@ export function createAuthProvider(auth, options = {}) {
   switch (auth.mode) {
     case 'none':
       return { async headers() { return {}; }, invalidate() {} };
+    case 'user':
+      // Discovery is anonymous. A call carries the signed-in user's token (manager.callAsUser), never these headers.
+      return { async headers() { return {}; }, invalidate() {} };
     case 'header':
       return {
         async headers() {
