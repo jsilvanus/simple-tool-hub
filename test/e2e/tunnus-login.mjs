@@ -61,22 +61,39 @@ async function nextCode(baseline) {
   throw new Error('no new sign-in code appeared in the Tunnus log');
 }
 
+// The first form on a Tunnus interaction page that the sign-in flow knows how to submit. The
+// whole action is taken (it ends in the step name), so the POST goes to that step.
+function formOn(body, pageUrl) {
+  for (const match of body.matchAll(/<form[^>]*\baction="([^"]+)"/g)) {
+    const action = new URL(match[1].replace(/&amp;/g, '&'), pageUrl).href;
+    const path = new URL(action).pathname;
+    for (const kind of ['email', 'code', 'name', 'continue', 'confirm']) {
+      if (path.endsWith(`/${kind}`)) return { action, kind };
+    }
+  }
+  return null;
+}
+
 // 1. Unauthenticated visit is sent to the provider.
 let p = await go(`${hub}/`);
 assert.ok(p.url.startsWith(`${idp}/`), `expected redirect to provider, got ${p.url}`);
-const uid = /action="([^"]+)\/email"/.exec(p.body)?.[1];
-assert.ok(uid, 'provider email form not found');
 
-// 2. Email, then the emailed code.
-const baseline = codeLines().length;
-await go(`${idp}${uid}/email`, form({ email }));
-p = await go(`${idp}${uid}/code`, form({ code: await nextCode(baseline) }));
-
-// A new address signs up: Tunnus asks for a display name once the code is accepted.
-const nameAction = /action="([^"]+)\/name"/.exec(p.body)?.[1];
-if (nameAction) {
-  const action = new URL(nameAction.replace(/&amp;/g, '&'), p.url).href;
-  p = await go(action, form({ name: 'E2E User' }));
+// 2. Follows Tunnus's interaction steps until the hub is reached: email, the emailed code, the
+// display name a new address supplies, then consent (skipped for first-party clients) or continue.
+let baseline = 0;
+for (let step = 0; step < 10 && !p.url.startsWith(`${hub}/`); step++) {
+  const next = formOn(p.body, p.url);
+  if (!next) break;
+  if (next.kind === 'email') {
+    baseline = codeLines().length;
+    p = await go(next.action, form({ email }));
+  } else if (next.kind === 'code') {
+    p = await go(next.action, form({ code: await nextCode(baseline) }));
+  } else if (next.kind === 'name') {
+    p = await go(next.action, form({ name: 'E2E User' }));
+  } else {
+    p = await go(next.action, form({}));
+  }
 }
 assert.ok(p.url.startsWith(`${hub}/`), `expected return to hub, got ${p.url}`);
 assert.equal(p.res.status, 200);
