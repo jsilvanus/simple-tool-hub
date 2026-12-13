@@ -9,7 +9,7 @@ import { createHash, randomBytes } from 'node:crypto';
 /**
  * @typedef {{ issuer: string, clientId: string, clientSecret: string, redirectUri: string,
  *   email: string, logsCmd: string }} TunnusOptions
- * @typedef {'email' | 'code' | 'continue' | 'confirm'} FormKind
+ * @typedef {'email' | 'code' | 'name' | 'continue' | 'confirm'} FormKind
  */
 
 const FORM_TYPE = 'application/x-www-form-urlencoded';
@@ -108,7 +108,7 @@ export function createTunnusClient({ issuer, clientId, clientSecret, redirectUri
     for (const match of body.matchAll(/<form[^>]*\baction="([^"]+)"/g)) {
       const action = new URL(match[1].replace(/&amp;/g, '&'), pageUrl).href;
       const path = new URL(action).pathname;
-      for (const kind of /** @type {FormKind[]} */ (['email', 'code', 'continue', 'confirm'])) {
+      for (const kind of /** @type {FormKind[]} */ (['email', 'code', 'name', 'continue', 'confirm'])) {
         if (path.endsWith(`/${kind}`)) return { action, kind };
       }
     }
@@ -162,6 +162,9 @@ export function createTunnusClient({ issuer, clientId, clientSecret, redirectUri
         fields = new URLSearchParams({ email });
       } else if (form.kind === 'code') {
         fields = new URLSearchParams({ code: await nextCode(baseline) });
+      } else if (form.kind === 'name') {
+        // A new address signs up: Tunnus asks for a display name once the code is accepted.
+        fields = new URLSearchParams({ name: 'Gateway E2E' });
       }
       res = await hop(form.action, { method: 'POST', body: fields });
       url = form.action;
