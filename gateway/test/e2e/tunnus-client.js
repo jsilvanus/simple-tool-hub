@@ -70,6 +70,21 @@ export function createTunnusClient({ issuer, clientId, clientSecret, redirectUri
   }
 
   /**
+   * The one-time code from a logged sign-in mail. The console mail transport logs the subject
+   * ("Your sign-in code: 123456") and the text ("Your sign-in code is 123456. ..."), not a `code`
+   * field, so the code is read from those.
+   * @param {string} line
+   * @returns {string}
+   */
+  function codeFromLine(line) {
+    const entry = JSON.parse(line);
+    if (typeof entry.code === 'string') return entry.code;
+    const match = /sign-in code:? (?:is )?(\d{4,10})/.exec(`${entry.subject ?? ''} ${entry.text ?? ''}`);
+    assert.ok(match, 'no sign-in code in the Tunnus log line');
+    return match[1];
+  }
+
+  /**
    * Waits for a sign-in code logged after the first `baseline` code lines, and returns it.
    * @param {number} baseline
    * @returns {Promise<string>}
@@ -77,7 +92,7 @@ export function createTunnusClient({ issuer, clientId, clientSecret, redirectUri
   async function nextCode(baseline) {
     for (let i = 0; i < 40; i++) {
       const lines = codeLines();
-      if (lines.length > baseline) return JSON.parse(lines[lines.length - 1]).code;
+      if (lines.length > baseline) return codeFromLine(lines[lines.length - 1]);
       await new Promise((r) => setTimeout(r, 300));
     }
     throw new Error('no new sign-in code appeared in the Tunnus log');
