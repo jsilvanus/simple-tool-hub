@@ -48,7 +48,7 @@ export function registerCapabilityTools(server, { catalogue, invoker }) {
   if (invoker) {
     server.registerTool('invoke_capability', {
       title: 'Invoke capability',
-      description: 'Call a capability you may use with arguments matching its input schema (see describe_capability). Returns the downstream result: content, structuredContent and isError. Failures come back as tool errors with a code: timeout, unavailable, downstream_error, invalid_arguments, rate_limited.',
+      description: 'Call a capability you may use with arguments matching its input schema (see describe_capability). Returns the downstream result: content, structuredContent and isError. Failures come back as tool errors with a code: timeout, unavailable, downstream_error, invalid_arguments, rate_limited, not_found, account_required or forbidden.',
       inputSchema: z.object({
         id: z.string().min(1).max(128),
         arguments: z.record(z.string().max(128), z.unknown()).optional()

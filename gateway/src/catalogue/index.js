@@ -25,8 +25,9 @@ export { sanitizeTool, summaryOf } from './sanitize.js';
  * @property {object} annotations
  * @property {string} schemaHash
  * @property {string} discoveredAt
- * @property {'tool'} source
+ * @property {'tool' | 'provider'} source
  * @property {Readiness} readiness
+ * @property {string} [requiresAccount]  A connected-account provider id (provider items only).
  */
 
 /**
@@ -68,7 +69,11 @@ export function createCatalogue({
     return isAvailable(serverId) ? 'ready' : 'unavailable';
   }
 
-  /** @param {any} record @returns {PublicCapability} */
+  /**
+   * A record in the public shape. A `requiresAccount` item is `unavailable` until connected accounts
+   * exist (phase 9), whatever the server's state.
+   * @param {any} record @returns {PublicCapability}
+   */
   function toPublic(record) {
     return {
       id: record.id,
@@ -82,7 +87,8 @@ export function createCatalogue({
       schemaHash: record.schemaHash,
       discoveredAt: record.discoveredAt,
       source: record.source,
-      readiness: readinessOf(record.serverId),
+      readiness: record.requiresAccount !== undefined ? 'unavailable' : readinessOf(record.serverId),
+      ...(record.requiresAccount !== undefined ? { requiresAccount: record.requiresAccount } : {}),
     };
   }
 

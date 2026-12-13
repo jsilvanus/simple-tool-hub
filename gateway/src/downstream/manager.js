@@ -15,6 +15,17 @@ export const DEFAULT_BACKOFF_BASE_MS = 30_000;
 export const DOWN_AFTER_FAILURES = 3;
 /** Upper bound on tools/list pages for one server, a guard against cursors that never end. */
 export const MAX_TOOL_PAGES = 100;
+/** Capability-provider contract v1 (docs/capability-provider-v1.md). */
+export const CAPABILITY_PROVIDER_EXTENSION = 'io.github.jsilvanus/capability-provider';
+export const CAPABILITY_PROVIDER_VERSION = 1;
+/** Tools a provider server uses for the contract. They are never catalogued or callable as plain tools. */
+export const PROVIDER_RESERVED_TOOLS = Object.freeze(['cp_list', 'cp_describe', 'cp_invoke']);
+/** Caps on cp_list paging (spec section 2.1). Beyond them the gateway keeps what it has. */
+export const MAX_PROVIDER_PAGES = 50;
+export const MAX_PROVIDER_ITEMS = 1000;
+const PROVIDER_ID_RE = /^[a-z0-9_.-]{1,64}$/;
+const PROVIDER_TITLE_MAX_CHARS = 200;
+const PROVIDER_ACCOUNT_MAX_CHARS = 64;
 
 export class DownstreamUnavailableError extends Error {
   constructor(serverId) {
@@ -51,6 +62,80 @@ function describeError(err) {
 function byName(a, b) {
   if (a.name < b.name) return -1;
   return a.name > b.name ? 1 : 0;
+}
+
+/** @param {unknown} v @returns {v is Record<string, any>} */
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * The contract declaration of a connected server, or undefined when it does not declare it.
+ * A discover result (2026-07-28) carries it under `capabilities`; an initialize result (2025-11-25)
+ * under the server capabilities. The version is whatever was declared, so the caller can reject it.
+ * @param {{ getDiscoverResult: () => any, getServerCapabilities: () => any }} client
+ * @returns {{ version: unknown } | undefined}
+ */
+export function declaredContract(client) {
+  const fromDiscover = client.getDiscoverResult()?.capabilities?.extensions;
+  const extensions = fromDiscover ?? client.getServerCapabilities()?.extensions;
+  if (!isPlainObject(extensions) || !Object.hasOwn(extensions, CAPABILITY_PROVIDER_EXTENSION)) return undefined;
+  return { version: isPlainObject(extensions[CAPABILITY_PROVIDER_EXTENSION]) ? extensions[CAPABILITY_PROVIDER_EXTENSION].version : undefined };
+}
+
+/**
+ * Checks one cp_list item (spec section 2.1). Returns the tool-shaped entry the catalogue ingests,
+ * or the reason the item is dropped. The item's id becomes the entry's name.
+ * @param {unknown} raw
+ * @returns {{ entry: any, reason: null } | { entry: null, reason: string }}
+ */
+export function providerEntry(raw) {
+  if (!isPlainObject(raw)) return { entry: null, reason: 'item is not an object' };
+  const item = raw;
+  if (typeof item.id !== 'string' || !PROVIDER_ID_RE.test(item.id)) return { entry: null, reason: 'item id is missing or invalid' };
+  if (typeof item.title !== 'string' || Array.from(item.title).length > PROVIDER_TITLE_MAX_CHARS) {
+    return { entry: null, reason: 'item title is missing or longer than 200 characters' };
+  }
+  if (typeof item.description !== 'string') return { entry: null, reason: 'item description is missing' };
+  if (!isPlainObject(item.inputSchema) || item.inputSchema.type !== 'object') {
+    return { entry: null, reason: 'item inputSchema is not a JSON Schema object' };
+  }
+  if (item.outputSchema !== undefined && !isPlainObject(item.outputSchema)) return { entry: null, reason: 'item outputSchema is not an object' };
+  if (item.annotations !== undefined && !isPlainObject(item.annotations)) return { entry: null, reason: 'item annotations is not an object' };
+  if (item.requiresAccount !== undefined && (
+    typeof item.requiresAccount !== 'string' || item.requiresAccount === '' || item.requiresAccount.length > PROVIDER_ACCOUNT_MAX_CHARS
+  )) {
+    return { entry: null, reason: 'item requiresAccount is not a provider id' };
+  }
+  return {
+    reason: null,
+    entry: {
+      name: item.id,
+      title: item.title,
+      description: item.description,
+      inputSchema: item.inputSchema,
+      outputSchema: item.outputSchema,
+      annotations: item.annotations,
+      source: 'provider',
+      requiresAccount: item.requiresAccount,
+    },
+  };
+}
+
+/**
+ * Reads one cp_list page. A malformed page (a tool error, no page object, wrong version, no items
+ * array, a non-string cursor) throws, which makes the whole discovery fail.
+ * @param {any} result
+ * @returns {{ items: unknown[], nextCursor: string | undefined }}
+ */
+export function parseProviderPage(result) {
+  const page = result?.structuredContent;
+  if (result?.isError === true || !isPlainObject(page)) throw new Error('cp_list did not return a page');
+  if (page.version !== CAPABILITY_PROVIDER_VERSION || !Array.isArray(page.items)) throw new Error('cp_list page is malformed');
+  if (page.nextCursor !== undefined && page.nextCursor !== null && typeof page.nextCursor !== 'string') {
+    throw new Error('cp_list nextCursor is not a string');
+  }
+  return { items: page.items, nextCursor: typeof page.nextCursor === 'string' && page.nextCursor !== '' ? page.nextCursor : undefined };
 }
 
 /**
@@ -97,6 +182,10 @@ export function createDownstreamManager({
       protocolVersion: null,
       discover: null,
       tools: [],
+      /** Validated capability-provider items (provider servers only), in cp_list order. */
+      providerItems: [],
+      /** Why the server is `degraded` without a failed discovery, e.g. `provider_contract_missing`. */
+      healthReasons: [],
       fingerprint: '',
       health: 'down',
       available: false,
@@ -149,6 +238,18 @@ export function createDownstreamManager({
     const { server } = state;
     const client = new Client({ name: 'toolhub-gateway', version: PKG.version }, {
       versionNegotiation: { mode: 'auto', probe: { timeoutMs: server.limits.timeoutMs } },
+      // A provider's tools/list_changed refreshes both its plain tools and its cp_list items.
+      // Only for provider servers, so an ordinary server's behaviour is unchanged.
+      ...(server.capabilityProvider ? {
+        listChanged: {
+          tools: {
+            autoRefresh: false,
+            onChanged: (error) => {
+              if (!error) discoverState(state).catch(() => {});
+            },
+          },
+        },
+      } : {}),
     });
     client.onclose = () => {
       if (state.client === client) state.client = null;
@@ -193,21 +294,112 @@ export function createDownstreamManager({
     }
   }
 
-  function onSuccess(state, tools) {
+  /**
+   * Lists a provider's capabilities through cp_list (spec section 2.1). Invalid items are dropped
+   * with a warning, an item whose id is a plain tool's name loses to the plain tool, and the paging
+   * caps stop the walk while keeping what was collected. A malformed page throws.
+   * @param {any} state
+   * @param {Set<string>} plainNames
+   */
+  async function listProviderItems(state, plainNames) {
+    const { server } = state;
+    const items = [];
+    const seenIds = new Set();
+    const seenCursors = new Set();
+    let cursor;
+    let received = 0;
+    for (let page = 1; ; page += 1) {
+      const result = await state.client.callTool(
+        { name: 'cp_list', arguments: cursor === undefined ? {} : { cursor } },
+        { timeout: server.limits.timeoutMs },
+      );
+      const parsed = parseProviderPage(result);
+      let capped = false;
+      for (/** @type {any} */ const raw of parsed.items) {
+        if (received >= MAX_PROVIDER_ITEMS) {
+          capped = true;
+          break;
+        }
+        received += 1;
+        const { entry, reason } = providerEntry(raw);
+        const rawId = /** @type {any} */ (raw)?.id;
+        const itemId = typeof rawId === 'string' ? rawId.slice(0, 64) : null;
+        if (!entry) {
+          logger.warn({ serverId: server.id, itemId, reason }, 'provider item dropped');
+          continue;
+        }
+        if (seenIds.has(entry.name)) {
+          logger.warn({ serverId: server.id, itemId, reason: 'duplicate item id' }, 'provider item dropped');
+          continue;
+        }
+        seenIds.add(entry.name);
+        if (plainNames.has(entry.name)) {
+          logger.warn({ serverId: server.id, itemId, reason: 'id collides with a plain tool' }, 'provider item dropped');
+          continue;
+        }
+        items.push(entry);
+      }
+      if (capped) {
+        logger.warn({ serverId: server.id, items: items.length, maxItems: MAX_PROVIDER_ITEMS }, 'cp_list item cap reached; keeping the items so far');
+        return items;
+      }
+      if (parsed.nextCursor === undefined) return items;
+      if (received >= MAX_PROVIDER_ITEMS || page >= MAX_PROVIDER_PAGES) {
+        logger.warn({ serverId: server.id, pages: page, items: items.length }, 'cp_list paging cap reached; keeping the items so far');
+        return items;
+      }
+      if (seenCursors.has(parsed.nextCursor)) throw new Error('cp_list returned a repeated cursor');
+      seenCursors.add(parsed.nextCursor);
+      cursor = parsed.nextCursor;
+    }
+  }
+
+  /**
+   * One complete discovery of a server: its tools, and for a provider its items. Applies the
+   * contract checks of spec section 1. The result's `reasons` are the degraded reasons.
+   * @param {any} state
+   * @returns {Promise<{ tools: any[], providerItems: any[], reasons: string[] }>}
+   */
+  async function discoverServer(state) {
+    const { server } = state;
+    const allTools = await listAllTools(state);
+    const declared = declaredContract(state.client);
+    if (!server.capabilityProvider) {
+      if (declared) {
+        logger.warn({ serverId: server.id }, 'server declares the capability-provider contract but capabilityProvider is off; treating it as an ordinary server');
+      }
+      return { tools: allTools, providerItems: [], reasons: [] };
+    }
+    // Reserved names are never plain tools on a provider; the contract tools are the gateway's interface.
+    const tools = allTools.filter((tool) => !PROVIDER_RESERVED_TOOLS.includes(tool.name));
+    const reasons = [];
+    if (declared && declared.version !== CAPABILITY_PROVIDER_VERSION) reasons.push('provider_version_unsupported');
+    const names = new Set(allTools.map((tool) => tool.name));
+    if (!PROVIDER_RESERVED_TOOLS.every((name) => names.has(name))) reasons.push('provider_contract_missing');
+    if (reasons.length > 0) return { tools, providerItems: [], reasons };
+    const providerItems = await listProviderItems(state, new Set(tools.map((tool) => tool.name)));
+    return { tools, providerItems, reasons: [] };
+  }
+
+  function onSuccess(state, { tools, providerItems, reasons }) {
     const sorted = [...tools].sort(byName);
-    const fingerprint = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
+    const sortedItems = [...providerItems].sort(byName);
+    const fingerprint = createHash('sha256').update(JSON.stringify([...sorted, ...sortedItems].sort(byName))).digest('hex');
     const changed = fingerprint !== state.fingerprint;
     state.tools = deepFreeze(structuredClone(sorted));
+    state.providerItems = deepFreeze(structuredClone(sortedItems));
+    state.healthReasons = [...reasons];
     state.fingerprint = fingerprint;
     state.failures = 0;
     state.lastError = null;
     state.lastSuccessAt = now();
     state.available = true;
     state.nextAttemptAt = now() + refreshIntervalMs;
-    setHealth(state, 'ok');
+    setHealth(state, reasons.length > 0 ? 'degraded' : 'ok');
     if (changed) {
       try {
-        onToolsChanged(state.server.id, state.tools);
+        // Plain tools and provider entries go to the catalogue together; it tells them apart by `source`.
+        onToolsChanged(state.server.id, [...state.tools, ...state.providerItems]);
       } catch (err) {
         logger.error({ serverId: state.server.id, err: describeError(err) }, 'onToolsChanged callback failed');
       }
@@ -217,6 +409,8 @@ export function createDownstreamManager({
   async function onFailure(state, err) {
     state.failures += 1;
     state.lastError = describeError(err);
+    // The failure is the reason now; the contract verdict of the last good discovery no longer applies.
+    state.healthReasons = [];
     // A failed session is closed so the next attempt reconnects from scratch.
     await closeClient(state);
     const delay = Math.min(backoffBaseMs * 2 ** (state.failures - 1), backoffCapMs);
@@ -241,13 +435,26 @@ export function createDownstreamManager({
     state.lastAttemptAt = now();
     try {
       if (!state.client) await connectState(state);
-      const tools = await listAllTools(state);
-      onSuccess(state, tools);
+      onSuccess(state, await discoverServer(state));
     } catch (err) {
       if (!stopped) await onFailure(state, err);
       else await closeClient(state);
     }
     scheduleNext(state);
+  }
+
+  /**
+   * Gives a call the session it needs. A `degraded` server whose session was dropped gets one lazy
+   * reconnect (shared with concurrent callers); a `down` server fails fast.
+   */
+  async function ensureCallable(serverId) {
+    const state = mustState(serverId);
+    if (stopped) throw new Error('downstream manager is stopped');
+    if (!state.client && state.health !== 'down') {
+      await discoverState(state);
+    }
+    if (!state.available || !state.client) throw new DownstreamUnavailableError(serverId);
+    return state;
   }
 
   /** Concurrent calls for one server share a single discovery run. */
@@ -268,6 +475,7 @@ export function createDownstreamManager({
       health: state.health,
       available: state.available,
       toolCount: state.tools.length,
+      healthReasons: [...state.healthReasons],
       protocolVersion: state.protocolVersion,
       discover: state.discover ? structuredClone(state.discover) : null,
       consecutiveFailures: state.failures,
@@ -332,7 +540,9 @@ export function createDownstreamManager({
     getTools(serverId) {
       const state = states.get(serverId);
       if (!state) return null;
-      return { serverId, health: state.health, available: state.available, tools: state.tools };
+      return {
+        serverId, health: state.health, available: state.available, tools: state.tools, providerItems: state.providerItems,
+      };
     },
 
     /**
@@ -349,17 +559,33 @@ export function createDownstreamManager({
      * @param {{ signal?: AbortSignal, onprogress?: (progress: { progress: number, total?: number, message?: string }) => void }} [options]
      */
     async callTool(serverId, name, args, { signal, onprogress } = {}) {
-      const state = mustState(serverId);
-      if (stopped) throw new Error('downstream manager is stopped');
-      if (!state.client && state.health !== 'down') {
-        await discoverState(state);
-      }
-      if (!state.available || !state.client) throw new DownstreamUnavailableError(serverId);
+      const state = await ensureCallable(serverId);
       if (typeof name !== 'string' || !state.tools.some((tool) => tool.name === name)) {
         throw new Error(`unknown tool "${String(name).slice(0, 100)}" on server "${serverId}"`);
       }
       return state.client.callTool(
         { name, arguments: args ?? {} },
+        { signal, onprogress, timeout: state.server.limits.timeoutMs },
+      );
+    },
+
+    /**
+     * Calls one capability-provider item through the server's `cp_invoke` tool, as
+     * `{ id: itemId, arguments }`. Same availability rules as callTool. Throws for an item the last
+     * discovery did not list. The contract tools themselves are never callable by name.
+     *
+     * @param {string} serverId
+     * @param {string} itemId
+     * @param {Record<string, unknown> | undefined} args
+     * @param {{ signal?: AbortSignal, onprogress?: (progress: { progress: number, total?: number, message?: string }) => void }} [options]
+     */
+    async invokeProvider(serverId, itemId, args, { signal, onprogress } = {}) {
+      const state = await ensureCallable(serverId);
+      if (typeof itemId !== 'string' || !state.providerItems.some((item) => item.name === itemId)) {
+        throw new Error(`unknown provider item "${String(itemId).slice(0, 100)}" on server "${serverId}"`);
+      }
+      return state.client.callTool(
+        { name: 'cp_invoke', arguments: { id: itemId, arguments: args ?? {} } },
         { signal, onprogress, timeout: state.server.limits.timeoutMs },
       );
     },
