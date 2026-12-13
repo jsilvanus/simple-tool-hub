@@ -38,14 +38,14 @@ async function withBareSchema(fn) {
 }
 
 test('migrations apply once; a second run applies nothing and the tables exist', { skip: dbSkip }, () => withTestDatabase(async (db, schema) => {
-  assert.deepEqual(db.applied, ['001_initial.sql', '002_connected_accounts.sql']);
+  assert.deepEqual(db.applied, ['001_initial.sql', '002_connected_accounts.sql', '003_pending_connections.sql']);
   assert.deepEqual(await runMigrations(db.pool), []);
   const { rows } = await db.pool.query(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, [schema],
   );
   assert.deepEqual(rows.map((r) => r.table_name), [
     'audit_events', 'browser_sessions', 'capability_pins', 'connected_accounts', 'logout_jti', 'oauth_states',
-    'schema_migrations', 'users',
+    'pending_connections', 'schema_migrations', 'users',
   ]);
 }));
 
@@ -58,7 +58,7 @@ test('a runner waits for the advisory lock, and concurrent runners apply each mi
   assert.equal(finished, false, 'the runner must wait while another session holds the lock');
   await holder.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
   holder.release();
-  assert.deepEqual(await running, ['001_initial.sql', '002_connected_accounts.sql']);
+  assert.deepEqual(await running, ['001_initial.sql', '002_connected_accounts.sql', '003_pending_connections.sql']);
 }));
 
 test('two runners started together apply each migration exactly once', { skip: dbSkip }, () => withBareSchema(async (pool) => {
@@ -135,7 +135,7 @@ test('audit rows hold only the fixed columns, and purge removes rows past retent
   assert.equal(await db.jtis.remember('live-jti', Math.floor(Date.now() / 1000) + 3600), true);
 
   const counts = await purgeExpired(db.pool, { retentionDays: 90 });
-  assert.deepEqual(counts, { auditEvents: 1, logoutJtis: 1 });
+  assert.deepEqual(counts, { auditEvents: 1, logoutJtis: 1, pendingConnections: 0 });
   const { rows } = await db.pool.query('SELECT outcome, duration_ms, sub FROM audit_events');
   assert.deepEqual(rows, [{ outcome: 'ok', duration_ms: 13, sub: 'u1' }]);
 }));

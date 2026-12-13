@@ -127,8 +127,25 @@ test('auth client_credentials needs exactly one of tokenUrl or issuer and a set 
   rejects(rawConfig({ auth: { ...full, tokenUrl: 'http://auth.example.com/token' } }), /must use https/, { DOCS_SECRET: 's' });
 });
 
-test('auth user mode and unknown modes are rejected', () => {
-  rejects(rawConfig({ auth: { mode: 'user', provider: 'tunnus' } }), /"user" is not supported yet/);
+test('auth user mode needs a configured provider and the account settings', () => {
+  const provider = {
+    id: 'tunnus', title: 'Tunnus', issuer: 'https://tunnus.example.test', clientId: 'gateway-connect',
+    clientSecretEnv: 'PROVIDER_SECRET', scopes: ['openid'], resource: 'https://downstream.example.test/mcp',
+  };
+  const user = { mode: 'user', provider: 'tunnus' };
+  const settings = {
+    PROVIDER_SECRET: 'x'.repeat(20), DATABASE_URL: 'postgres://gw@127.0.0.1/gw', AUTH_MODE: 'oauth',
+    GATEWAY_PUBLIC_URL: 'https://gw.example.test', GATEWAY_STATE_SECRET: 'y'.repeat(32),
+  };
+  const withUser = (extra = {}) => ({ ...rawConfig({ auth: user }), providers: [provider], ...extra });
+
+  rejects(rawConfig({ auth: user }), /not a configured provider/, settings);
+  rejects(withUser(), /need DATABASE_URL/, { ...settings, DATABASE_URL: undefined });
+  rejects(withUser(), /need AUTH_MODE=oauth/, { ...settings, AUTH_MODE: 'none' });
+  rejects(withUser(), /need GATEWAY_PUBLIC_URL/, { ...settings, GATEWAY_PUBLIC_URL: undefined });
+  rejects(withUser(), /GATEWAY_STATE_SECRET, at least 32/, { ...settings, GATEWAY_STATE_SECRET: 'short' });
+  const cfg = validateConfig(withUser(), { env: settings });
+  assert.deepEqual(cfg.servers[0].auth, user);
   rejects(rawConfig({ auth: { mode: 'basic' } }), /mode must be one of none, header, client_credentials/);
 });
 

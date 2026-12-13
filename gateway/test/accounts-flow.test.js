@@ -36,6 +36,9 @@ async function startGateway(db, { issuer, providers }) {
     GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true',
     GATEWAY_TOKEN_KEYS: TOKEN_KEYS,
     PROVIDER_SECRET: PROVIDER_SECRET,
+    GATEWAY_PUBLIC_URL: origin,
+    GATEWAY_STATE_SECRET: 'z'.repeat(40),
+    DATABASE_URL: 'postgres://unused.example.test/gw',
   };
   const config = validateConfig({ servers: [], providers }, { env });
   const app = createApp({ config, env, db });
@@ -117,11 +120,12 @@ function logoutToken(issuer, overrides = {}) {
 }
 
 test('providers need a database, the token key ring, and the browser login: startup refuses otherwise', async () => {
-  const config = validateConfig({ servers: [], providers: [discoveryProvider('https://tunnus.example.test')] }, { env: { PROVIDER_SECRET } });
-  assert.throws(() => createApp({ config, env: { PROVIDER_SECRET } }), /providers need DATABASE_URL/);
+  const settings = { PROVIDER_SECRET, GATEWAY_PUBLIC_URL: 'https://gw.example.test', GATEWAY_STATE_SECRET: 'z'.repeat(40) };
+  const config = validateConfig({ servers: [], providers: [discoveryProvider('https://tunnus.example.test')] }, { env: { ...settings, DATABASE_URL: 'postgres://unused.example.test/gw' } });
+  assert.throws(() => createApp({ config, env: settings }), /providers need DATABASE_URL/);
   // The stores are never used by these checks, which fail before anything is opened.
   const stub = /** @type {any} */ ({ pool: {} });
-  assert.throws(() => createApp({ config, env: { PROVIDER_SECRET }, db: stub }), /providers need GATEWAY_TOKEN_KEYS/);
+  assert.throws(() => createApp({ config, env: settings, db: stub }), /providers need GATEWAY_TOKEN_KEYS/);
   assert.throws(
     () => createApp({ config, env: { PROVIDER_SECRET, GATEWAY_TOKEN_KEYS: TOKEN_KEYS }, db: stub }),
     /need the browser login settings/,

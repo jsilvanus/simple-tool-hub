@@ -10,7 +10,7 @@ const textOf = (result) => result.content.map((c) => c.text ?? '').join('\n');
 test('a provider item is invoked through cp_invoke with { id: itemId, arguments }', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.check', arguments: { day: 'monday' } });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.check', arguments: { day: 'monday' } });
     assert.notEqual(result.isError, true);
     assert.equal(textOf(result), 'ran loans.check');
     assert.deepEqual(stack.fx.invocations, [{ id: 'loans.check', arguments: { day: 'monday' } }]);
@@ -26,11 +26,11 @@ test('a provider item is invoked through cp_invoke with { id: itemId, arguments 
 test('the pinned input schema is checked before the provider is called', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.lookup', arguments: {} });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.lookup', arguments: {} });
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error, 'invalid_arguments');
     assert.deepEqual(stack.fx.invocations, [], 'lookup is the plain tool here, so the provider is not called');
-    const plain = await stack.invoker.invoke({ user: null, capabilityId: 'prov.lookup', arguments: { q: 'x' } });
+    /** @type {any} */ const plain = await stack.invoker.invoke({ user: null, capabilityId: 'prov.lookup', arguments: { q: 'x' } });
     assert.equal(textOf(plain), 'plain lookup x');
   } finally {
     await stack.stop();
@@ -40,7 +40,7 @@ test('the pinned input schema is checked before the provider is called', async (
 test('a provider error code is mapped to the gateway code, with the provider message', async () => {
   const stack = await startProviderStack();
   try {
-    const forbidden = await stack.invoker.invoke({ user: null, capabilityId: 'prov.errors.forbidden', arguments: undefined });
+    /** @type {any} */ const forbidden = await stack.invoker.invoke({ user: null, capabilityId: 'prov.errors.forbidden', arguments: undefined });
     assert.equal(forbidden.isError, true);
     assert.deepEqual(forbidden.structuredContent, { error: 'forbidden', message: 'the provider refused with forbidden' });
     assert.equal(stack.audit().at(-1).outcome, 'tool_error');
@@ -53,7 +53,7 @@ test('a provider error code is mapped to the gateway code, with the provider mes
 test('an unknown provider error code is treated as unavailable', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.errors.teapot', arguments: undefined });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.errors.teapot', arguments: undefined });
     assert.equal(result.structuredContent.error, 'unavailable');
     assert.equal(stack.audit().at(-1).errorClass, 'unavailable');
   } finally {
@@ -75,7 +75,7 @@ test('error codes map as the spec table says', () => {
 test('a requiresAccount item is refused as unavailable, without calling the provider', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.history', arguments: {} });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.history', arguments: {} });
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.status, 'unavailable');
     assert.equal(result.structuredContent.error, 'unavailable');
@@ -91,7 +91,7 @@ test('a requiresAccount item is refused as unavailable, without calling the prov
 test('a destructive provider item that is not allowed is not found, and the provider is not called', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.renew', arguments: {} });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.renew', arguments: {} });
     assert.equal(result.isError, true);
     assert.equal(textOf(result), 'Capability not found.');
     assert.deepEqual(stack.fx.invocations, []);
@@ -104,7 +104,7 @@ test('a destructive provider item that is not allowed is not found, and the prov
 test('an unknown provider item id is not found and does not reach the provider', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.nope', arguments: {} });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.nope', arguments: {} });
     assert.equal(textOf(result), 'Capability not found.');
     assert.deepEqual(stack.fx.invocations, []);
   } finally {
@@ -115,7 +115,7 @@ test('an unknown provider item id is not found and does not reach the provider',
 test('the reserved tools are not capabilities, so invoking their names is not found', async () => {
   const stack = await startProviderStack();
   try {
-    const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.cp_invoke', arguments: {} });
+    /** @type {any} */ const result = await stack.invoker.invoke({ user: null, capabilityId: 'prov.cp_invoke', arguments: {} });
     assert.equal(textOf(result), 'Capability not found.');
     assert.deepEqual(stack.fx.invocations, []);
   } finally {
@@ -126,7 +126,7 @@ test('the reserved tools are not capabilities, so invoking their names is not fo
 test('the result size cap applies to provider results', async () => {
   const stack = await startProviderStack({ server: { limits: { timeoutMs: 30000, maxResultBytes: 400 } } });
   try {
-    const result = await stack.invoker.invoke({
+    /** @type {any} */ const result = await stack.invoker.invoke({
       user: null, capabilityId: 'prov.loans.check', arguments: { pad: 'x'.repeat(1000) },
     });
     assert.equal(result.structuredContent, undefined, 'structuredContent is dropped when over the cap');
@@ -139,9 +139,9 @@ test('the result size cap applies to provider results', async () => {
 test('invocations of provider items count against the per-user rate limit', async () => {
   const stack = await startProviderStack({ env: { GATEWAY_RATE_LIMIT_PER_MIN: '1' } });
   try {
-    const first = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.check', arguments: {} });
+    /** @type {any} */ const first = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.check', arguments: {} });
     assert.notEqual(first.isError, true);
-    const second = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.check', arguments: {} });
+    /** @type {any} */ const second = await stack.invoker.invoke({ user: null, capabilityId: 'prov.loans.check', arguments: {} });
     assert.equal(second.structuredContent.error, 'rate_limited');
     assert.equal(stack.fx.invocations.length, 1);
   } finally {

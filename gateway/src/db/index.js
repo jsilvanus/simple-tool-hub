@@ -2,7 +2,7 @@
 // The database is optional. Callers only open one when DATABASE_URL is set.
 import pg from 'pg';
 import { runMigrations } from './migrate.js';
-import { createAccountStore, createJtiStore, createOAuthStateStore, createPgAuditStore, createPgPinStore, createSessionStore, createUserStore } from './stores.js';
+import { createAccountStore, createJtiStore, createOAuthStateStore, createPendingStore, createPgAuditStore, createPgPinStore, createSessionStore, createUserStore } from './stores.js';
 
 const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -15,7 +15,8 @@ const SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/;
  * @property {ReturnType<typeof createSessionStore>} sessions
  * @property {ReturnType<typeof createJtiStore>} jtis
  * @property {ReturnType<typeof createAccountStore>} accounts  Connected accounts (phase 8)
- * @property {ReturnType<typeof createOAuthStateStore>} oauthStates  Pending connections (phase 8)
+ * @property {ReturnType<typeof createOAuthStateStore>} oauthStates  OAuth round trips of a connection (phase 8)
+ * @property {ReturnType<typeof createPendingStore>} pending  Single-use connect links of the hand-off (phase 9)
  * @property {string[]} applied  Migration files applied by this open
  * @property {() => Promise<void>} close
  */
@@ -52,6 +53,7 @@ export async function openDatabase({ url, searchPath, migrationsDir }) {
     jtis: createJtiStore(pool),
     accounts: createAccountStore(),
     oauthStates: createOAuthStateStore(),
+    pending: createPendingStore(),
     applied,
     close: () => pool.end(),
   };

@@ -282,13 +282,13 @@ export function createOAuthStateStore() {
   return {
     /**
      * @param {any} q
-     * @param {{ state: string, userSub: string, sessionId: string, providerId: string, codeVerifier: Buffer | null, nonce: string | null, expiresAt: Date }} row
+     * @param {{ state: string, userSub: string, sessionId: string, providerId: string, codeVerifier: Buffer | null, nonce: string | null, expiresAt: Date, pendingId?: string | null }} row
      */
-    async insert(q, { state, userSub, sessionId, providerId, codeVerifier, nonce, expiresAt }) {
+    async insert(q, { state, userSub, sessionId, providerId, codeVerifier, nonce, expiresAt, pendingId = null }) {
       await q.query(
-        `INSERT INTO oauth_states (state, user_sub, browser_session_id, provider_id, code_verifier, nonce, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [state, userSub, sessionId, providerId, codeVerifier, nonce, expiresAt],
+        `INSERT INTO oauth_states (state, user_sub, browser_session_id, provider_id, code_verifier, nonce, expires_at, pending_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [state, userSub, sessionId, providerId, codeVerifier, nonce, expiresAt, pendingId],
       );
     },
     /**
@@ -297,19 +297,19 @@ export function createOAuthStateStore() {
      * check changes nothing.
      * @param {any} q
      * @param {{ state: string, userSub: string, sessionId: string, providerId: string }} key
-     * @returns {Promise<{ nonce: string | null, code_verifier: Buffer | null } | null>}
+     * @returns {Promise<{ nonce: string | null, code_verifier: Buffer | null, pending_id: string | null } | null>}
      */
     async consume(q, { state, userSub, sessionId, providerId }) {
       // The verifier is cleared as the row is used: a spent state keeps nothing secret.
       const { rows } = await q.query(
         `WITH target AS (
-           SELECT state, nonce, code_verifier FROM oauth_states
+           SELECT state, nonce, code_verifier, pending_id FROM oauth_states
             WHERE state = $1 AND user_sub = $2 AND browser_session_id = $3 AND provider_id = $4
               AND used_at IS NULL AND expires_at > now()
             FOR UPDATE)
          UPDATE oauth_states o SET used_at = now(), code_verifier = NULL
            FROM target t WHERE o.state = t.state
-         RETURNING t.nonce, t.code_verifier`,
+         RETURNING t.nonce, t.code_verifier, t.pending_id`,
         [state, userSub, sessionId, providerId],
       );
       return rows[0] ?? null;
@@ -325,6 +325,56 @@ export function createOAuthStateStore() {
     /** @param {any} q @param {string} state @param {Buffer} codeVerifier */
     async replaceVerifier(q, state, codeVerifier) {
       await q.query('UPDATE oauth_states SET code_verifier = $2 WHERE state = $1', [state, codeVerifier]);
+    },
+  };
+}
+
+/**
+ * Pending connections: the single-use connect links that the hand-off issues to AI clients (migration 003).
+ * Rows hold the user, the provider, the time, and the account the link produced. Nothing secret.
+ * @typedef {{ id: string, user_sub: string, provider_id: string, account_id: string | null,
+ *   used_at: Date | null, expires_at: Date, expired: boolean }} PendingRow
+ */
+export function createPendingStore() {
+  return {
+    /**
+     * @param {any} q
+     * @param {{ id: string, userSub: string, providerId: string, expiresAt: Date }} row
+     */
+    async insert(q, { id, userSub, providerId, expiresAt }) {
+      await q.query(
+        'INSERT INTO pending_connections (id, user_sub, provider_id, expires_at) VALUES ($1, $2, $3, $4)',
+        [id, userSub, providerId, expiresAt],
+      );
+    },
+    /**
+     * The row, with `expired` computed by the database clock. Null when unknown.
+     * @param {any} q @param {string} id @returns {Promise<PendingRow | null>}
+     */
+    async find(q, id) {
+      const { rows } = await q.query(
+        `SELECT id, user_sub, provider_id, account_id, used_at, expires_at, expires_at <= now() AS expired
+           FROM pending_connections WHERE id = $1`,
+        [id],
+      );
+      return rows[0] ?? null;
+    },
+    /**
+     * Marks the link used, but only for the user and provider it was issued to, and only once and before
+     * it expires. Returns true when the claim was made; false changes nothing.
+     * @param {any} q @param {{ id: string, userSub: string, providerId: string }} key
+     */
+    async claim(q, { id, userSub, providerId }) {
+      const { rowCount } = await q.query(
+        `UPDATE pending_connections SET used_at = now()
+          WHERE id = $1 AND user_sub = $2 AND provider_id = $3 AND used_at IS NULL AND expires_at > now()`,
+        [id, userSub, providerId],
+      );
+      return rowCount === 1;
+    },
+    /** @param {any} q @param {string} id @param {string} accountId */
+    async attachAccount(q, id, accountId) {
+      await q.query('UPDATE pending_connections SET account_id = $2 WHERE id = $1', [id, accountId]);
     },
   };
 }

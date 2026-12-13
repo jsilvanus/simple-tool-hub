@@ -63,6 +63,19 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
     }).catch(() => logger.error({ errorClass: 'audit_write' }, 'audit row not stored'));
   }
 
+  /**
+   * A hand-off lifecycle event: one audit line and one audit row. Carries the pending connection id, which
+   * is the only identifier beyond the account and provider ids. Never a URL.
+   * @param {'handoff_started' | 'handoff_completed'} event
+   * @param {{ sub: string, providerId: string, accountId?: string | null, pendingId: string }} details
+   */
+  async function recordHandoff(event, { sub, providerId, accountId = null, pendingId }) {
+    auditAccount(logger, { event, sub, accountId, providerId, pendingId });
+    await db.audit.insert({
+      sub, capability: null, server: null, accountId, outcome: event, durationMs: null,
+    }).catch(() => logger.error({ errorClass: 'audit_write' }, 'audit row not stored'));
+  }
+
   /** @param {string} id */
   function requireUuid(id) {
     if (typeof id !== 'string' || !UUID_RE.test(id)) throw new AccountError('not_found');
@@ -171,6 +184,8 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
     hasProvider(providerId) {
       return byId.has(providerId);
     },
+    /** Audit a hand-off event (see recordHandoff). Used by the hand-off module for handoff_started. */
+    recordHandoff,
     /** The callback URL registered at the provider. */
     redirectUriFor,
     /**
@@ -193,12 +208,13 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
     },
 
     /**
-     * Starts a connection: stores a single-use pending record bound to the user, the browser session and
-     * the provider, and returns the provider's authorization URL.
-     * @param {{ sub: string, sessionId: string, providerId: string }} input
+     * Starts a connection: stores a single-use OAuth state bound to the user, the browser session and the
+     * provider, and returns the provider's authorization URL. `pendingId` links the round trip to a
+     * hand-off connect link (phase 9); the callback then completes that link.
+     * @param {{ sub: string, sessionId: string, providerId: string, pendingId?: string | null }} input
      * @returns {Promise<{ url: string }>}
      */
-    async beginConnect({ sub, sessionId, providerId }) {
+    async beginConnect({ sub, sessionId, providerId, pendingId = null }) {
       const def = definition(providerId);
       const state = randomState();
       const nonce = def.scopes.includes('openid') ? randomNonce() : null;
@@ -218,6 +234,7 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
         codeVerifier: codeVerifier ? cipher.encrypt(codeVerifier, aadState(sub, providerId, state)) : null,
         nonce,
         expiresAt: new Date(now() + PENDING_TTL_MS),
+        pendingId,
       });
       return { url };
     },
@@ -227,7 +244,7 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
      * unexpired and belong to this user, this browser session and this provider; otherwise nothing
      * changes and the call throws state_rejected.
      * @param {{ sub: string, sessionId: string, providerId: string, currentUrl: URL }} input
-     * @returns {Promise<{ accountId: string, reconnected: boolean }>}
+     * @returns {Promise<{ accountId: string, reconnected: boolean, pendingId: string | null }>}
      */
     async completeConnect({ sub, sessionId, providerId, currentUrl }) {
       const def = definition(providerId);
@@ -265,10 +282,15 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
           expiresAt: payload.expires_at ? new Date(payload.expires_at) : null,
           scopes,
         });
+        if (pending.pending_id) await db.pending.attachAccount(client, pending.pending_id, row.id);
         return row;
       });
       await record('connect', { sub, accountId: saved.id, providerId });
-      return { accountId: saved.id, reconnected: !saved.inserted };
+      const pendingId = pending.pending_id ?? null;
+      if (pendingId) {
+        await recordHandoff('handoff_completed', { sub, providerId, accountId: saved.id, pendingId });
+      }
+      return { accountId: saved.id, reconnected: !saved.inserted, pendingId };
     },
 
     /**
@@ -345,7 +367,21 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
       if (row.state === 'suspended') throw new AccountError('suspended');
       if (row.state === 'reauthorization_required') throw new AccountError('reauthorization_required');
       if (!needsRefresh(row)) return decryptPayload(row).access_token;
-      return withAccountLock(accountId, () => refreshLocked(accountId, userSub));
+      return withAccountLock(accountId, () => refreshLocked(accountId, userSub, undefined));
+    },
+
+    /**
+     * Refreshes after a downstream server rejected the access token (HTTP 401), even though it has not
+     * expired. Unless the stored token has already changed since `staleToken` was read (another caller
+     * refreshed it), the refresh always runs. Same errors as getAccessToken.
+     * @param {string} accountId
+     * @param {string} userSub
+     * @param {string} staleToken
+     * @returns {Promise<string>}
+     */
+    async refreshAfterRejection(accountId, userSub, staleToken) {
+      requireUuid(accountId);
+      return withAccountLock(accountId, () => refreshLocked(accountId, userSub, staleToken));
     },
 
     /**
@@ -373,14 +409,16 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
    * The refresh itself, under the row lock. The outcome is decided inside the transaction and the
    * state change is committed before any error is thrown from here.
    */
-  async function refreshLocked(accountId, userSub) {
+  async function refreshLocked(accountId, userSub, staleToken) {
     const outcome = await withTransaction(pool, async (client) => {
       const row = await db.accounts.findOwned(client, accountId, userSub, { lock: true });
       if (!row) return { kind: 'not_found' };
       if (row.state === 'suspended') return { kind: 'suspended' };
       if (row.state === 'reauthorization_required') return { kind: 'reauthorization_required' };
-      // Another caller may have refreshed while this one waited for the lock.
-      if (!needsRefresh(row)) return { kind: 'token', token: decryptPayload(row).access_token };
+      // Another caller may have refreshed while this one waited for the lock. After a rejection the token
+      // that was rejected is the reference: a different stored token means the refresh already happened.
+      const current = staleToken === undefined ? !needsRefresh(row) : decryptPayload(row).access_token !== staleToken;
+      if (current) return { kind: 'token', token: decryptPayload(row).access_token };
 
       const def = byId.get(row.provider_id);
       if (!def) return { kind: 'invalid_provider', providerId: row.provider_id };

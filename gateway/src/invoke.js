@@ -7,6 +7,8 @@ import pino from 'pino';
 import { ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
 import { auditInvoke } from './audit.js';
 import { DownstreamUnavailableError } from './downstream/manager.js';
+import { AccountError } from './accounts/errors.js';
+import { accountProviderOf } from './config.js';
 
 export const DEFAULT_RATE_LIMIT_PER_MIN = 60;
 export const DEFAULT_MAX_CONCURRENT = 4;
@@ -46,8 +48,8 @@ export function mapProviderErrorCode(code) {
 }
 
 /**
- * The answer for a `requiresAccount` capability. Connected accounts arrive in phase 9, so the status
- * is always `unavailable` for now.
+ * The answer for a `requiresAccount` capability when there is no signed-in gateway user to connect an
+ * account for (AUTH_MODE=none, or an anonymous caller), or the provider is not configured.
  * @returns {import('@modelcontextprotocol/server').CallToolResult & { structuredContent: { error: string, status: string, message: string } }}
  */
 export function accountUnavailable() {
@@ -286,6 +288,17 @@ export function translateFailure(err, { callerAborted, timedOut, timeoutMs }) {
  * @property {Record<string, unknown> | undefined} arguments
  * @property {AbortSignal} [signal]  The client's cancellation, from the request context.
  * @property {(progress: { progress: number, total?: number, message?: string }) => void} [onprogress]
+ * @property {string} [account]  The account id the caller picked (user mode and requiresAccount items).
+ * @property {{ pending: string, capability: string } | undefined} [handoffState]  The verified requestState of a retry.
+ */
+
+/**
+ * What `invoke` resolves with: a CallToolResult, or one of two account outcomes that the tool layer turns
+ * into the answer each client type gets (src/accounts/responses.js). `handoff` carries a connect link;
+ * `selectAccount` lists the user's usable accounts for the provider.
+ * @typedef {import('@modelcontextprotocol/server').CallToolResult
+ *   | { handoff: { pendingId: string, url: string, expiresAt: Date, providerId: string, reconnect: boolean, capabilityId: string } }
+ *   | { selectAccount: { provider: string, accounts: { id: string, label: string }[] } }} InvokeResult
  */
 
 /**
@@ -297,13 +310,17 @@ export function translateFailure(err, { callerAborted, timedOut, timeoutMs }) {
  *   logger?: { info: Function, warn: Function, error: Function, debug?: Function },
  *   now?: () => number,
  *   auditStore?: { insert(event: object): Promise<void> },
+ *   connections?: ReturnType<typeof import('./accounts/service.js').createConnectedAccounts> | null,
+ *   handoff?: ReturnType<typeof import('./accounts/handoff.js').createHandoff> | null,
  * }} deps
  */
 export function createInvoker({
   catalogue, manager, config, limiter, logger = pino({ level: 'silent' }), now = () => Date.now(), auditStore,
+  connections = null, handoff = null,
 }) {
   /** @type {Map<string, import('./config.js').ServerLimits>} */
   const limitsByServer = new Map(config.servers.map((server) => [server.id, server.limits]));
+  const serversById = new Map(config.servers.map((server) => [server.id, server]));
   const validators = createValidatorCache();
 
   /**
@@ -320,10 +337,58 @@ export function createInvoker({
   }
 
   /**
+   * Picks the account an invoke uses for a provider. In order: the account the caller named (it must be the
+   * user's, for this provider; otherwise `not_found`); the account a retry's requestState points at, once it
+   * is connected; the only usable account, or the default one; several usable accounts without a default
+   * (`select`); no usable account (`handoff`, with `reconnect` when an account exists but needs it).
+   * @param {{ user: import('./auth/index.js').GatewayUser, provider: string, requested: string | undefined,
+   *   handoffState: InvokeInput['handoffState'], capabilityId: string }} input
+   * @returns {Promise<
+   *   { kind: 'use', account: { id: string, label: string } }
+   *   | { kind: 'handoff', reconnect: boolean }
+   *   | { kind: 'select', accounts: { id: string, label: string }[] }
+   *   | { kind: 'not_found' }>}
+   */
+  async function chooseAccount({ user, provider, requested, handoffState, capabilityId }) {
+    const rows = await connections.listForUser(user.sub);
+    const mine = rows.filter((row) => row.providerId === provider);
+    if (requested !== undefined) {
+      const row = mine.find((candidate) => candidate.id === requested);
+      if (!row) return { kind: 'not_found' };
+      return row.state === 'active' ? { kind: 'use', account: row } : { kind: 'handoff', reconnect: true };
+    }
+    if (handoffState && handoffState.capability === capabilityId && handoff) {
+      const produced = await handoff.producedAccount(handoffState.pending, user.sub, provider);
+      const row = produced ? mine.find((candidate) => candidate.id === produced && candidate.state === 'active') : undefined;
+      if (row) return { kind: 'use', account: row };
+    }
+    const usable = mine.filter((row) => row.state === 'active');
+    if (usable.length === 0) return { kind: 'handoff', reconnect: mine.length > 0 };
+    const chosen = usable.find((row) => row.isDefault) ?? (usable.length === 1 ? usable[0] : null);
+    if (chosen) return { kind: 'use', account: chosen };
+    return { kind: 'select', accounts: usable.map((row) => ({ id: row.id, label: row.label })) };
+  }
+
+  /**
+   * Issues (or re-issues, for a retry) the connect link for the user and provider.
+   * @param {{ user: import('./auth/index.js').GatewayUser, server: string, provider: string, capabilityId: string,
+   *   reconnect: boolean, handoffState: InvokeInput['handoffState'] }} input
+   */
+  async function handoffOutcome({ user, server, provider, capabilityId, reconnect, handoffState }) {
+    const link = await handoff.start({
+      sub: user.sub,
+      providerId: provider,
+      reconnect,
+      reuse: handoffState && handoffState.capability === capabilityId ? handoffState.pending : null,
+    });
+    return { outcome: /** @type {const} */ ('handoff'), server, result: { handoff: { ...link, capabilityId } } };
+  }
+
+  /**
    * Runs one invocation after the rate limit has been passed.
    * @param {InvokeInput} input
    */
-  async function perform({ user, capabilityId, arguments: args, signal, onprogress }) {
+  async function perform({ user, capabilityId, arguments: args, signal, onprogress, account, handoffState }) {
     // Permission is checked again here: discovery is never trusted to have run for this call.
     if (!catalogue.canUse(user, capabilityId)) {
       return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
@@ -332,18 +397,12 @@ export function createInvoker({
     if (!capability) {
       return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
     }
-    if (capability.requiresAccount !== undefined) {
-      return {
-        outcome: /** @type {const} */ ('error'),
-        server: capability.serverId,
-        errorClass: 'unavailable',
-        result: accountUnavailable(),
-      };
-    }
-    if (capability.readiness !== 'ready') {
+    const server = capability.serverId;
+    // A server that is down hides its capabilities, whether or not they need an account.
+    if (!catalogue.isServerAvailable(server)) {
       return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
     }
-    const server = capability.serverId;
+    const provider = accountProviderOf(serversById.get(server), capability.requiresAccount);
     const isProvider = capability.source === 'provider';
 
     const entry = validators.get(capability.schemaHash, capability.inputSchema);
@@ -371,10 +430,63 @@ export function createInvoker({
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
       if (!manager) throw new DownstreamUnavailableError(server);
-      // A provider item goes through the server's cp_invoke; a plain tool is called by its name.
-      const raw = isProvider
-        ? await manager.invokeProvider(server, capability.toolName, input, { signal: combined, onprogress })
-        : await manager.callTool(server, capability.toolName, input, { signal: combined, onprogress });
+      let raw;
+      if (provider !== null) {
+        // Without a signed-in gateway user there is no account to find, and no way to hand off.
+        if (user === null || connections === null || !connections.hasProvider(provider)) {
+          return { outcome: /** @type {const} */ ('error'), server, errorClass: 'unavailable', result: accountUnavailable() };
+        }
+        const choice = await chooseAccount({ user, provider, requested: account, handoffState, capabilityId });
+        if (choice.kind === 'not_found') {
+          return {
+            outcome: /** @type {const} */ ('denied'),
+            server,
+            errorClass: 'not_found',
+            result: toolError('not_found', 'no connected account of that id can be used for this capability'),
+          };
+        }
+        if (choice.kind === 'select') {
+          return { outcome: /** @type {const} */ ('select_account'), server, result: { selectAccount: { provider, accounts: choice.accounts } } };
+        }
+        if (choice.kind === 'handoff') {
+          return handoffOutcome({ user, server, provider, capabilityId, reconnect: choice.reconnect, handoffState });
+        }
+        const chosen = choice.account;
+        /** @param {unknown} err */
+        const accountFailure = (err) => {
+          const code = /** @type {any} */ (err)?.code;
+          if (err instanceof AccountError && ['reauthorization_required', 'suspended', 'not_found'].includes(code)) {
+            return handoffOutcome({ user, server, provider, capabilityId, reconnect: true, handoffState });
+          }
+          return { outcome: /** @type {const} */ ('error'), server, errorClass: 'unavailable', result: toolError('unavailable', 'the account could not be used right now') };
+        };
+        let token;
+        try {
+          token = await connections.getAccessToken(chosen.id, user.sub);
+        } catch (err) {
+          if (err instanceof AccountError) return accountFailure(err);
+          throw err;
+        }
+        try {
+          raw = await manager.callAsUser(server, {
+            kind: isProvider ? 'provider' : 'tool',
+            name: capability.toolName,
+            args: input,
+            token,
+            refresh: (rejected) => connections.refreshAfterRejection(chosen.id, user.sub, rejected),
+            signal: combined,
+            onprogress,
+          });
+        } catch (err) {
+          if (err instanceof AccountError) return accountFailure(err);
+          throw err;
+        }
+      } else if (isProvider) {
+        // A provider item goes through the server's cp_invoke; a plain tool is called by its name.
+        raw = await manager.invokeProvider(server, capability.toolName, input, { signal: combined, onprogress });
+      } else {
+        raw = await manager.callTool(server, capability.toolName, input, { signal: combined, onprogress });
+      }
       const providerCode = isProvider && raw.isError === true ? raw.structuredContent?.error : undefined;
       if (typeof providerCode === 'string') {
         // The provider's own failure: its code mapped to the gateway's code, its message cleaned.
@@ -402,9 +514,10 @@ export function createInvoker({
 
   return {
     /**
-     * Handles one invoke_capability call. Always resolves with a CallToolResult; never throws for
-     * a capability or downstream failure.
+     * Handles one invoke_capability call. Always resolves; never throws for a capability or downstream
+     * failure. The result is a CallToolResult, or an account outcome (see InvokeResult).
      * @param {InvokeInput} input
+     * @returns {Promise<InvokeResult>}
      */
     async invoke(input) {
       const started = now();

@@ -44,6 +44,9 @@ docker run --rm -p 3000:3000 -v "$PWD/gateway.config.js:/config/gateway.config.j
 | `AUDIT_RETENTION_DAYS` | Days to keep audit rows, default `90`, positive integer. Used by the daily purge and `gateway-admin purge`. Only meaningful with `DATABASE_URL`. |
 | `SESSION_SECRET` | Signs the browser session and login cookies. At least 32 characters. Required, with the three `OIDC_CLIENT_*` / `OIDC_REDIRECT_URI` settings, for the browser login. Never logged. |
 | `GATEWAY_TOKEN_KEYS` | Key ring that encrypts connected-account tokens: `kid1:base64,kid2:base64`, first entry active, each key 32 random bytes in base64. Required when the config has `providers`. Never logged. See [Connected accounts](#connected-accounts). |
+| `GATEWAY_PUBLIC_URL` | Public base URL of the gateway, for example `https://tools.example/gateway`. Its path must be `BASE_PATH`, with no query or fragment. Required when the config has user-mode servers or `providers`: connect links are built from it. |
+| `GATEWAY_STATE_SECRET` | Signs the requestState of a hand-off for 2026-07-28 clients. At least 32 characters. Required with user-mode servers or `providers`. Never logged. The state is signed, not encrypted, and holds only the pending connection id and the capability id. |
+| `GATEWAY_LEGACY_URL_ELICITATION` | `true` makes 2025-11-25 callers get the `-32042` URL elicitation error instead of the ordinary result with the link. Default off. Every 2025 caller gets the error when on, so enable it only where all such clients handle it. See [Hand-off](#hand-off). |
 | `OIDC_CLIENT_ID` | The gateway's browser client at Tunnus (confidential, code flow with PKCE). Also the audience that back-channel logout tokens must carry. |
 | `OIDC_CLIENT_SECRET` | The browser client's secret. Never logged. |
 | `OIDC_REDIRECT_URI` | Public URL of `/auth/callback`, for example `https://gateway.example.org/gateway/auth/callback`. Its path must be `BASE_PATH` + `/auth/callback`. |
@@ -96,7 +99,7 @@ The proxy must therefore route both `<BASE_PATH>/mcp` and `<BASE_PATH>/.well-kno
 
 ## Connected accounts
 
-Phase 8. A gateway user can connect accounts at providers that the administrator configures (top-level `providers` in the config file). A server with `auth: { mode: 'user' }` will use those accounts; that wiring is phase 9, so for now the accounts are stored and managed but no invocation uses them. Connected accounts need `DATABASE_URL`, the browser login and `GATEWAY_TOKEN_KEYS`. Startup fails with a message naming the missing setting otherwise.
+A gateway user can connect accounts at providers that the administrator configures (top-level `providers` in the config file). A server with `auth: { mode: 'user', provider }`, and a capability provider's item with `requiresAccount`, use the signed-in user's accounts of that provider (see [Hand-off](#hand-off)). Connected accounts need `DATABASE_URL`, the browser login, `GATEWAY_TOKEN_KEYS` and `GATEWAY_PUBLIC_URL`. Startup fails with a message naming the missing setting otherwise.
 
 Each provider is one of two shapes. Discovery: `issuer` alone, and the endpoints come from the issuer's metadata (OIDC or RFC 8414). Explicit: `authorizationEndpoint` and `tokenEndpoint`, with optional `revocationEndpoint`, `userinfoEndpoint` and an `issuer` identifier. The identifier is what an ID token's `iss` and an RFC 9207 `iss` parameter are checked against, so `openid` in `scopes` needs it.
 
@@ -121,13 +124,46 @@ Config example: [gateway.config.example.js](gateway.config.example.js). Provider
 
 **Tokens.** Each access and refresh token is stored as one AES-256-GCM blob in `connected_accounts.token_ciphertext`. The blob names its key (`kid`), holds a random 12-byte IV and a 16-byte tag, and is bound to `user_sub|provider_id|account_id` as additional data, so a copied row does not decrypt for another user or account. A pending connection's PKCE verifier is encrypted the same way. Keys come from `GATEWAY_TOKEN_KEYS`; the first entry encrypts new data and every entry decrypts. The database holds no plaintext token and no client secret.
 
-**Using a token (phase 9 and tests).** `getAccessToken(accountId, userSub)` returns an access token. It refreshes when the token expires within 60 seconds, with one refresh per account at a time (a process lock, and a row lock across processes), so concurrent callers share one refresh. A refresh the provider rejects with `invalid_grant` sets the account to `reauthorization_required`, and the user reconnects from the account page. A transient failure leaves the account as it is. An account that is `suspended` never returns a token.
+**Using a token.** `getAccessToken(accountId, userSub)` returns an access token. It refreshes when the token expires within 60 seconds, with one refresh per account at a time (a process lock, and a row lock across processes), so concurrent callers share one refresh. A refresh the provider rejects with `invalid_grant` sets the account to `reauthorization_required`, and the user reconnects from the account page. A transient failure leaves the account as it is. An account that is `suspended` never returns a token.
 
 **States.** `active`; `reauthorization_required` (the provider rejected the refresh token: reconnect); `suspended` (a back-channel logout arrived for the user. Nothing is deleted, and the next browser sign-in makes the account `active` again).
 
 **Key rotation and backup.** Losing `GATEWAY_TOKEN_KEYS` makes every stored token unreadable. Users then reconnect; nothing else breaks. Keep a copy of the key ring in your secret store before the first connection. To rotate, put a new key first and keep the old one in the ring, then run `gateway-admin rekey`. It re-encrypts every stored token and pending verifier under the first key, in batches, each in its own transaction. It is safe to run again, and the old key can be removed once it reports nothing left to do.
 
 Connection events go to the audit log (`audit: 'account'`) and to `audit_events`: `connect`, `refresh_failed` (with its error class), `disconnect`, `suspend` and `reactivate`. They carry the account id and the provider id, never a label, a subject, or a token.
+
+## Hand-off
+
+A call that needs a connected account (a user-mode server, or a provider item with `requiresAccount`) follows the order below. The account is chosen per call, with the signed-in user's own accounts only.
+
+1. An `account` argument of `invoke_capability` (or the direct tool's account choice): it must be one of the caller's accounts of the server's provider. Any other id gives `not_found`, with no hand-off. A suspended or reauthorization-required one leads to a hand-off with `reconnect`.
+2. On a retry after a hand-off, the account that the connect produced, if it is still active.
+3. The default active account, or the only active account.
+4. Several active accounts with no default: the result is `status: "select_account"` with `accounts: [{ id, label }]`. The caller repeats the call with `account`.
+5. No active account: a hand-off. A suspended or reauthorization-required account gives `reconnect: true`.
+
+**Readiness** is per user. `search_capabilities` and `describe_capability` show `ready`, `connect_account`, `select_account` or `unavailable`. `unavailable` means the server is down, the provider is not configured, or no user is signed in. A missing account is never reported as "not authorised" or as a missing capability. `describe_capability` also lists the usable accounts (id and label only). Direct-mode descriptions are unchanged.
+
+**The connect link** is `<GATEWAY_PUBLIC_URL>/account/connect/<provider>?pending=<id>`. It opens a confirm page, which needs a browser session of the user who made the call. A signed-out visitor is sent to sign-in and back to the link. Another user's session gets `403` and nothing changes. An expired link (10 minutes) or a used one gets `410`. The confirm POST is single use: it marks the link used, then starts the provider consent as on the account page.
+
+**Per client type.** The gateway tells the client type from the request (see the verification note below).
+
+| Client | Answer |
+|---|---|
+| 2026-07-28, declared URL elicitation | `InputRequiredResult` with one `elicitUrl` request, `connect`, and a signed `requestState`. The SDK opens the request through the client's elicitation handler and retries the call with `inputResponses`. If the connection is still pending on the retry, the same link is offered again. A decline or cancel ends the call with `account_required`. |
+| 2025-11-25, declared URL elicitation, with `GATEWAY_LEGACY_URL_ELICITATION=true` | JSON-RPC error `-32042` with the URL elicitation. The client opens the link, then calls again. |
+| Any other client | An ordinary result, `isError: false`, with `structuredContent: { status: "connect_account", provider, url, expiresAt, reconnect }` and the link in the text. The client opens the link, then calls again. |
+
+**Downstream call.** A call with an account runs on a per-call client with `Authorization: Bearer <access token>` on each request. The client is closed after the call. The token comes from `getAccessToken`. A downstream `401` refreshes the token once and retries the call once. A refresh the provider rejects, or a suspended account, becomes a hand-off with `reconnect: true`.
+
+**Audit.** A hand-off writes `handoff_started` (when the link is issued) and `handoff_completed` (when the account is saved). Both carry the account and provider ids and the pending connection id, never a URL. The invoke's own audit row has outcome `handoff` or `select_account`.
+
+**Verification (SDK 2.5.0).** Checked with `@modelcontextprotocol/client` and the server package:
+- 2026: `inputRequired.elicitUrl` reaches the client's `elicitation/create` handler in url mode, and the retry arrives with `inputResponses` and the echoed `requestState`. Throwing `UrlElicitationRequiredError` on a 2026 request fails with `-32603`, so the 2026 path never throws.
+- 2025: the SDK's `inputRequired` answer on a stateless legacy request fails with "the client ... did not declare the required capability", so it is unusable here. `UrlElicitationRequiredError` reaches a 2025 client as `-32042`, for a client that declared URL elicitation and for one that did not.
+- A stateless 2025 request does not reveal the client's declared capabilities to the gateway. That is why the `-32042` answer is behind `GATEWAY_LEGACY_URL_ELICITATION`. With it on, a 2025 client that did not declare URL elicitation also gets `-32042`.
+
+**Open issues.** The gateway cannot tell a 2025 client that declared URL elicitation from one that did not, so the 2025 answer is an operator choice. Discovery of user-mode servers is anonymous: the gateway lists their tools without the caller's token, so a tool that only a connected user can see is not hidden from others. The `requestState` is verified by the SDK on retry; a tampered value is refused (unit-tested), but the wire-level refusal of a tampered retry is not covered by an end-to-end test.
 
 ## Authentication (`AUTH_MODE=oauth`)
 
@@ -157,7 +193,7 @@ Each entry in `servers`:
 | `enabled` | boolean | `true` | A disabled server is validated but not contacted. |
 | `transport` | object | required | `{ "type": "http", "url": "<url>" }`. `stdio` is not supported yet. The URL is https, or `http` for loopback and private hosts when `GATEWAY_ALLOW_INSECURE_DOWNSTREAM=true`. No credentials in the URL. |
 | `groups` | string[] | `[]` | Tunnus groups allowed to see and use the server. Empty means every user. |
-| `auth` | object | `{ "mode": "none" }` | One of the modes below. `user` is not supported yet. |
+| `auth` | object | `{ "mode": "none" }` | One of the modes below. |
 | `tools` | object | `{}` | `allow`, `deny`: glob lists on tool names (`*` and `?` only). `groups`: map of exact tool name to the groups that may use it. Deny always wins. A non-empty `allow` hides every tool not listed. |
 | `policy` | object | `{ "readOnly": false, "allowDestructive": false }` | `readOnly: true` hides tools without `annotations.readOnlyHint: true`. `allowDestructive: false` hides tools with `annotations.destructiveHint: true` unless their exact name is in `tools.allow`. |
 | `limits` | object | `{ "timeoutMs": 30000, "maxResultBytes": 262144 }` | Positive integers. `timeoutMs` is the call deadline. `maxResultBytes` caps a result's JSON (see [Invoke](#invoke)). |
@@ -173,6 +209,7 @@ Each entry in `servers`:
 | `none` | none | No credentials sent. |
 | `header` | `name` (header name), `valueEnv` (env var name) | Sends `<name>: <value of valueEnv>` on every request. The value is read at request time. |
 | `client_credentials` | `clientId`, `clientSecretEnv`, exactly one of `tokenUrl` or `issuer`, optional `resource`, optional `scope` | OAuth client credentials. `issuer` is discovered through `/.well-known/openid-configuration`. Tokens are cached until 60 s before expiry. |
+| `user` | `provider` (id of a configured provider) | Each call carries the signed-in user's access token for that provider, from their connected account. Needs `AUTH_MODE=oauth`, `DATABASE_URL`, `GATEWAY_PUBLIC_URL`, `GATEWAY_STATE_SECRET` and the provider. Discovery of the server's tools is anonymous. See [Hand-off](#hand-off). |
 
 Example:
 
@@ -265,7 +302,7 @@ A direct call is an ordinary `invoke_capability` call underneath: the same permi
 `src/invoke.js` implements `invoke_capability`, and direct tools use the same path. Each call:
 
 1. Takes a slot from the caller's per-user limits (below). A refused call is never sent downstream.
-2. Re-checks visibility with `catalogue.canUse(user, id)`, and that the capability is `ready`. Hidden, unknown and unavailable ids all get the same `Capability not found.` tool error, with no `structuredContent`.
+2. Re-checks visibility with `catalogue.canUse(user, id)`, and that the server is up. A capability that needs an account is then resolved as in [Hand-off](#hand-off). `invoke_capability` takes an optional `account` argument for that choice. Hidden, unknown and unavailable ids all get the same `Capability not found.` tool error, with no `structuredContent`.
 3. Validates `arguments` against the pinned `inputSchema` with Ajv (JSON Schema 2020-12, `strict: false`). Compiled validators are cached by `schemaHash`, up to 256 entries. A schema that does not compile gives `invalid_schema`.
 4. Calls the downstream tool with `limits.timeoutMs` as its own deadline. The call's abort signal combines the timeout with the client's cancellation (`ctx.mcpReq.signal`). Downstream progress notifications are forwarded to the caller under its progress token.
 5. Passes `content`, `structuredContent` and `isError` through unchanged, subject to the result size cap.
@@ -280,6 +317,8 @@ A direct call is an ordinary `invoke_capability` call underneath: the same permi
 | `timeout` | `limits.timeoutMs` passed, including the SDK's own request timeout. | `timeout` |
 | `unavailable` | The downstream server became unavailable before the call. | `error` |
 | `downstream_error` | A downstream JSON-RPC or protocol error (for example `-32021`, `-32042`), or any other failed call. The message gives the code, never the downstream text. | `error` |
+| `not_found` | An `account` argument that is not one of the caller's accounts of the server's provider. No hand-off. | `denied` |
+| `account_required` | The client declined or cancelled the connect prompt of a 2026 hand-off. The call ends before the engine, so there is no audit row. | none |
 
 A downstream tool that returns `isError: true` is a normal result with `isError` kept, and is audited as `tool_error`.
 
@@ -319,7 +358,8 @@ Rows the gateway keeps in PostgreSQL, when `DATABASE_URL` is set:
 | `users` | `sub`, `email` (display only), created time, last sign-in time, state | Until the user row is deleted. No deletion job exists yet. |
 | `browser_sessions` | `sid` (random, not personal), `sub` | 8 hours from sign-in, and removed at sign-out or back-channel logout. Expired rows are purged daily. |
 | `connected_accounts` | `user_sub`, provider id, provider subject, account label (the provider's email or subject, for display), default flag, state, scopes, encrypted tokens and the key id | Until the user disconnects the account. Suspended accounts are kept until disconnected. Tokens are deleted at disconnect, and the provider is asked to revoke them. |
-| `oauth_states` | `user_sub`, browser session id, provider id, nonce, encrypted PKCE verifier | 10 minutes, then purged daily. A used state keeps no verifier. |
+| `oauth_states` | `user_sub`, browser session id, provider id, nonce, encrypted PKCE verifier, pending connection id | 10 minutes, then purged daily. A used state keeps no verifier. |
+| `pending_connections` | `user_sub` (the MCP caller's subject), provider id, the account it produced, creation, expiry and use times. No token and no URL. | 10 minutes after creation, then purged daily. A link is single use. Not a foreign key to `users`: a caller may never have signed in through the browser. |
 | `audit_events` | `sub`, capability id, server id, outcome, duration, error class. Never arguments, results or emails. | `AUDIT_RETENTION_DAYS`, default 90. |
 | `capability_pins` | None: tool names, server ids and schema hashes | Until the capability is removed by an administrator. |
 | `logout_jti` | Token id only | Until the token's expiry, then purged. |

@@ -153,6 +153,7 @@ function invokeOn(invoker, input) {
 function fakeCatalogue(capability) {
   return {
     canUse: () => true,
+    isServerAvailable: () => true,
     describe: () => ({ readiness: 'ready', ...capability }),
   };
 }

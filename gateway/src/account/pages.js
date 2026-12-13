@@ -62,11 +62,34 @@ ${body}
 `;
 }
 
-/** @param {{ basePath: string }} options */
-export function signedOutPage({ basePath }) {
+/**
+ * @param {{ basePath: string, next?: string | null }} options `next` is the path to come back to after sign-in
+ *   (a connect link), validated by the caller
+ */
+export function signedOutPage({ basePath, next = null }) {
+  const login = next ? `${esc(basePath)}/auth/login?next=${encodeURIComponent(next)}` : `${esc(basePath)}/auth/login`;
   return layout('Account', `<h1>Gateway account</h1>
 <p>You are not signed in.</p>
-<p><a href="${esc(basePath)}/auth/login">Sign in with Tunnus</a></p>`);
+<p><a href="${login}">Sign in with Tunnus</a></p>`);
+}
+
+/**
+ * The confirm step of a hand-off connect link. The form posts the page's CSRF token and the pending id to
+ * the connect route; nothing happens until the user presses the button.
+ * @param {{ basePath: string, providerId: string, providerTitle: string, pendingId: string, csrf: string,
+ *   email: string | null, expiresAt: Date }} options
+ */
+export function connectConfirmPage({ basePath, providerId, providerTitle, pendingId, csrf, email, expiresAt }) {
+  const base = esc(basePath);
+  return layout(`Connect ${providerTitle}`, `<h1>Connect ${esc(providerTitle)}</h1>
+<p>Signed in as <strong>${esc(email ?? 'no email address on record')}</strong>.</p>
+<p>An AI client needs a ${esc(providerTitle)} account for your gateway. Connect it only if you asked for this.</p>
+<form method="post" action="${base}/account/connect/${esc(providerId)}">
+<input type="hidden" name="csrf" value="${esc(csrf)}">
+<input type="hidden" name="pending" value="${esc(pendingId)}">
+<button type="submit">Connect ${esc(providerTitle)}</button>
+</form>
+<p>This link works once and expires at ${esc(expiresAt.toISOString())}.</p>`);
 }
 
 /**
