@@ -5,7 +5,7 @@ import { createApp } from '../src/app.js';
 import { validateConfig } from '../src/config.js';
 import { rawConfig, listen } from './helpers.js';
 
-test('/mcp serves an MCP server named toolhub-gateway with an empty tool list', async () => {
+test('/mcp serves an MCP server named toolhub-gateway with only the discovery tools', async () => {
   const config = validateConfig(rawConfig(), { env: {} });
   const h = await listen(createApp({ config, env: {} }));
   const client = new Client({ name: 'gateway-test', version: '0.0.0' });
@@ -14,7 +14,7 @@ test('/mcp serves an MCP server named toolhub-gateway with an empty tool list', 
     await client.connect(transport);
     assert.equal(client.getServerVersion()?.name, 'toolhub-gateway');
     const { tools } = await client.listTools();
-    assert.deepEqual(tools, []);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['describe_capability', 'search_capabilities']);
   } finally {
     await client.close().catch(() => {});
     await h.close();

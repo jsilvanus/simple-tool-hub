@@ -9,6 +9,9 @@ import client from 'prom-client';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createOAuthGate } from './auth/index.js';
+import { createCatalogue } from './catalogue/index.js';
+import { registerCapabilityTools } from './catalogue/tools.js';
+import { createAdminRouter } from './admin/api.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
 
@@ -32,11 +35,18 @@ export function normalizeBasePath(value) {
  * @param {object} [deps.authOptions]  Test seams for the OAuth gate (`now`, `jwksMinRefreshMs`,
  *   `groupCacheSeconds`, `fetchImpl`); see createOAuthGate.
  * @param {(server: import('@modelcontextprotocol/server').McpServer) => void} [deps.configureServer]
- *   Called once for each MCP server instance, to register tools. Tool callbacks get the request user
- *   from `getUser(ctx)` (src/auth/index.js).
+ *   Called once for each MCP server instance, to register extra tools. Tool callbacks get the request
+ *   user from `getUser(ctx)` (src/auth/index.js).
+ * @param {ReturnType<typeof import('./downstream/manager.js').createDownstreamManager>} [deps.manager]
+ *   Downstream manager, used for readiness and the admin API. Optional, so tests can omit it.
+ * @param {import('./catalogue/index.js').Catalogue} [deps.catalogue]
+ *   Capability catalogue behind search_capabilities and describe_capability. Required with `manager`,
+ *   because the caller must feed it from the manager's onToolsChanged. Without a manager it is built empty.
  * @returns {import('express').Express}
  */
-export function createApp({ config, env = process.env, logger = pino({ level: 'silent' }), authOptions, configureServer }) {
+export function createApp({
+  config, env = process.env, logger = pino({ level: 'silent' }), authOptions, configureServer, manager, catalogue: suppliedCatalogue,
+}) {
   const authMode = env.AUTH_MODE || 'none';
   if (authMode !== 'none' && authMode !== 'oauth') {
     throw new Error(`AUTH_MODE=${authMode} is not supported; use "none" or "oauth"`);
@@ -46,6 +56,16 @@ export function createApp({ config, env = process.env, logger = pino({ level: 's
     ? createOAuthGate({ env, basePath, logger, options: authOptions })
     : null;
   const metricsToken = env.METRICS_TOKEN || '';
+  if (manager && !suppliedCatalogue) {
+    // Without the catalogue the manager's tool changes would go nowhere, so the caller must wire it.
+    throw new Error('createApp: pass the catalogue that is fed by this manager\'s onToolsChanged');
+  }
+  const catalogue = suppliedCatalogue ?? createCatalogue({
+    config,
+    logger,
+    isAvailable: (serverId) => Boolean(manager?.getTools(serverId)?.available),
+  });
+  const adminToken = env.GATEWAY_ADMIN_TOKEN || '';
 
   const app = express();
   app.disable('x-powered-by');
@@ -71,6 +91,7 @@ export function createApp({ config, env = process.env, logger = pino({ level: 's
 
   const mcpHandler = createMcpHandler(() => {
     const server = new McpServer({ name: 'toolhub-gateway', version: PKG.version });
+    registerCapabilityTools(server, { catalogue });
     configureServer?.(server);
     return server;
   }, {
@@ -95,6 +116,10 @@ export function createApp({ config, env = process.env, logger = pino({ level: 's
     if (!ok) return res.status(metricsToken ? 401 : 404).end();
     res.type(registry.contentType).send(await registry.metrics());
   });
+  // The admin API does not exist at all unless GATEWAY_ADMIN_TOKEN is set (its routes then 404).
+  if (adminToken) {
+    r.use('/admin', createAdminRouter({ token: adminToken, manager, catalogue, logger }));
+  }
   if (gate) {
     r.get(gate.metadataRoutePath, gate.metadataHandler);
     // requireAuth sets req.auth; toNodeHandler forwards it to the MCP handler as authInfo.
