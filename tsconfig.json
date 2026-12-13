@@ -4,5 +4,6 @@
     "allowJs": true, "checkJs": true, "noEmit": true, "strict": false, "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.js", "examples/**/*.js"]
+  "include": ["src/**/*.js", "examples/**/*.js"],
+  "exclude": ["node_modules", "gateway"]
 }

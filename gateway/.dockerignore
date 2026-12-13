@@ -1,0 +1,5 @@
+node_modules
+test
+README.md
+gateway.config.js
+.env
