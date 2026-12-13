@@ -242,3 +242,7 @@ Exit codes: 0 success, 1 gateway or request failure (including a 401 or an unkno
 The admin API is `GET <BASE_PATH>/admin/servers`, `POST <BASE_PATH>/admin/servers/:id/refresh`, `GET <BASE_PATH>/admin/pending-approvals` and `POST <BASE_PATH>/admin/capabilities/:id/approve`. Each needs `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`. Without a token the gateway answers 404, and a wrong token gets 401. Put the admin routes behind network access control, because this token can approve tools.
 
 Test fixtures live in `test/fixtures/`. `legacy-server.js` is a hand-written 2025-era server (`initialize`, sessions, cursors, optional bearer check). `stateless-server.js` is a 2026-era server built on `@modelcontextprotocol/server`. Both can be stopped and restarted on the same port.
+
+## Capability providers
+
+A downstream server can implement the capability-provider contract (version 1). It offers higher-level capabilities through three reserved tools, `cp_list`, `cp_describe` and `cp_invoke`, and the gateway lists them as `<serverId>.<itemId>` capabilities. Enable it per server with `capabilityProvider: true`. A server that declares the contract but has the flag off is treated as an ordinary server. A provider that is missing the contract tools, or declares an unsupported version, is reported as `degraded` with a reason in `healthReasons`. Its plain tools keep working. The full contract is in [docs/capability-provider-v1.md](../docs/capability-provider-v1.md).

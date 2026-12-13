@@ -88,8 +88,9 @@ export async function run(argv, { env = process.env, fetchImpl = globalThis.fetc
       const result = await request('POST', `/servers/${encodeURIComponent(args[0])}/refresh`);
       if (result.error !== null) return result.error;
       const s = result.body;
+      const reasons = s.healthReasons?.length ? ` (${s.healthReasons.join(', ')})` : '';
       const detail = s.lastError ? `, last error: ${s.lastError}` : '';
-      out(`${s.id}: health ${s.health}, ${s.toolCount} tools${detail}`);
+      out(`${s.id}: health ${s.health}${reasons}, ${s.toolCount} tools${detail}`);
       return 0;
     }
     case 'pending-approvals': {

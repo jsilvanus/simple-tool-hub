@@ -86,7 +86,7 @@ function normalizeAnnotations(annotations) {
  * @typedef {{
  *   id: string, serverId: string, toolName: string, title: string, description: string,
  *   inputSchema: any, outputSchema: any, annotations: any,
- *   schemaHash: string, source: 'tool',
+ *   schemaHash: string, source: 'tool' | 'provider', requiresAccount?: string,
  * }} CapabilityFields
  */
 
@@ -129,6 +129,9 @@ export function sanitizeTool(serverId, raw) {
     DESCRIPTION_MAX_CHARS,
   );
 
+  // `source` and `requiresAccount` are undefined for plain tools, and canonicalJson drops undefined,
+  // so plain tools keep the hash they had before provider items existed.
+  const isProvider = raw.source === 'provider';
   const schemaHash = sha256Hex(canonicalJson({
     name: raw.name,
     title: raw.title,
@@ -136,6 +139,8 @@ export function sanitizeTool(serverId, raw) {
     inputSchema: raw.inputSchema,
     outputSchema: raw.outputSchema,
     annotations: raw.annotations,
+    source: isProvider ? 'provider' : undefined,
+    requiresAccount: isProvider ? raw.requiresAccount : undefined,
   }));
 
   return {
@@ -150,7 +155,8 @@ export function sanitizeTool(serverId, raw) {
       outputSchema: raw.outputSchema === undefined ? undefined : cleanSchema(raw.outputSchema),
       annotations,
       schemaHash,
-      source: 'tool',
+      source: isProvider ? 'provider' : 'tool',
+      ...(isProvider && raw.requiresAccount !== undefined ? { requiresAccount: raw.requiresAccount } : {}),
     },
   };
 }
