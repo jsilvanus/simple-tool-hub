@@ -2,7 +2,7 @@
 
 An MCP gateway for the Tool Hub: one MCP endpoint for AI clients in front of many managed MCP servers. This package is built in phases of the plan in [docs/mcp-gateway-plan.md](../docs/mcp-gateway-plan.md). It has gateway authentication (`AUTH_MODE=oauth`), the downstream client manager, the capability catalogue with pinning, search and describe, and `invoke_capability` with policy, limits and audit.
 
-**Status:** `/mcp` serves `search_capabilities`, `describe_capability` and `invoke_capability` over the downstream servers in the registry. `AUTH_MODE=none` (default) needs no login; `AUTH_MODE=oauth` requires a Tunnus access token. The image is built from `Dockerfile` by the `gateway-image` workflow, and `gateway-e2e` runs the gateway against a real Tunnus. Tunnus setup is in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), and an example Traefik deployment is in [docker-compose.example.yml](docker-compose.example.yml).
+**Status:** `/mcp` serves `search_capabilities`, `describe_capability` and `invoke_capability` over the downstream servers in the registry. `AUTH_MODE=none` (default) needs no login; `AUTH_MODE=oauth` requires a Tunnus access token. With `DATABASE_URL` set, pins and audit rows are stored in PostgreSQL, and with the browser-login settings there are account pages and back-channel logout (phase 7; see [Database](#database) and [Account pages](#account-pages-and-browser-login)). The image is built from `Dockerfile` by the `gateway-image` workflow, and `gateway-e2e` runs the gateway against a real Tunnus. Tunnus setup is in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), and an example Traefik deployment is in [docker-compose.example.yml](docker-compose.example.yml).
 
 ## Run
 
@@ -40,10 +40,46 @@ docker run --rm -p 3000:3000 -v "$PWD/gateway.config.js:/config/gateway.config.j
 | `GATEWAY_REFRESH_INTERVAL_MS` | Downstream discovery interval in milliseconds, default `600000`, minimum `1000`. |
 | `GATEWAY_RATE_LIMIT_PER_MIN` | Calls to `invoke_capability` per user in any sliding minute, default `60`, positive integer. Counted per `sub` (`anonymous` when `AUTH_MODE=none`). |
 | `GATEWAY_MAX_CONCURRENT` | `invoke_capability` calls one user may have in flight at once, default `4`, positive integer. |
+| `DATABASE_URL` | PostgreSQL connection string (`postgres://...`). Optional. Set it and the gateway applies migrations at startup, stores capability pins and audit rows in the database, and enables the browser login when its settings are also present. Unset, pins are in memory and audit goes to stdout only. Never logged. |
+| `AUDIT_RETENTION_DAYS` | Days to keep audit rows, default `90`, positive integer. Used by the daily purge and `gateway-admin purge`. Only meaningful with `DATABASE_URL`. |
+| `SESSION_SECRET` | Signs the browser session and login cookies. At least 32 characters. Required, with the three `OIDC_CLIENT_*` / `OIDC_REDIRECT_URI` settings, for the browser login. Never logged. |
+| `OIDC_CLIENT_ID` | The gateway's browser client at Tunnus (confidential, code flow with PKCE). Also the audience that back-channel logout tokens must carry. |
+| `OIDC_CLIENT_SECRET` | The browser client's secret. Never logged. |
+| `OIDC_REDIRECT_URI` | Public URL of `/auth/callback`, for example `https://gateway.example.org/gateway/auth/callback`. Its path must be `BASE_PATH` + `/auth/callback`. |
 
-Two more variables belong to the CLI, not the server: `GATEWAY_URL` and `GATEWAY_ADMIN_TOKEN` (see [Admin CLI](#admin-cli)). Downstream secrets are never set here. A server's `auth` names the variable that holds its secret (`valueEnv`, `clientSecretEnv`), and the variable must be set or startup fails.
+Two more variables belong to the CLI, not the server: `GATEWAY_URL` and `GATEWAY_ADMIN_TOKEN` (see [Admin CLI](#admin-cli)). `migrate` and `purge` read `DATABASE_URL` and `AUDIT_RETENTION_DAYS` instead.
 
-Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document.
+The browser login needs `DATABASE_URL`, `SESSION_SECRET`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` and `OIDC_ISSUER` together. With only some of them set it stays off and the startup log names the missing settings (names only, never values). Downstream secrets are never set here. A server's `auth` names the variable that holds its secret (`valueEnv`, `clientSecretEnv`), and the variable must be set or startup fails.
+
+Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document. With the browser login configured, `<BASE_PATH>/account`, `<BASE_PATH>/auth/login`, `<BASE_PATH>/auth/callback`, `<BASE_PATH>/auth/logout` and `<BASE_PATH>/auth/backchannel-logout` are served; otherwise those paths answer 404.
+
+## Database
+
+PostgreSQL is optional. Set `DATABASE_URL` to enable it. The gateway uses the `pg` driver, and the schema is plain SQL in [`migrations/`](migrations/), named `NNN_name.sql`.
+
+- **Migrations** run at startup, before the listener opens, and through `gateway-admin migrate`. Each file runs in its own transaction and is recorded in `schema_migrations`. A session-level advisory lock serialises concurrent runners, so two replicas starting together apply each file once. A failing file rolls back and stops the start.
+- **Tables** (`migrations/001_initial.sql`): `capability_pins` (one row per capability: approved hash or pending, first seen), `users` (`sub`, email, created, last seen, state), `browser_sessions` (one row per signed-in browser), `audit_events` (one row per `invoke_capability`), `logout_jti` (back-channel logout token ids, for replay protection), `schema_migrations`.
+- **Pins** are loaded at startup, before the first discovery, and written as they change. A restart keeps approvals and holds changed tools; a tool that first appears after a restart is pending, not approved.
+- **Migrations for Docker:** the image includes `migrations/`. A deployment that runs `gateway-admin migrate` as a separate job needs the same `DATABASE_URL`.
+- **Retention:** a purge job runs at startup and then once a day. It deletes audit rows older than `AUDIT_RETENTION_DAYS`, logout token ids past their expiry, and expired browser sessions. `gateway-admin purge` does the same once.
+
+The gateway's database user needs to create and alter tables in its schema for the migrations, and to read and write the others. No other privileges are needed.
+
+Tests that need PostgreSQL run when `TEST_DATABASE_URL` is set and are reported as skipped otherwise. Each suite creates and drops its own schema. CI runs them against a `postgres:16` service. Locally, for example, `TEST_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/gateway_test npm test`.
+
+## Account pages and browser login
+
+Enabled only when the settings in [Environment](#environment) are all present. The gateway is then a relying party for a second, confidential Tunnus client (the browser client). The MCP endpoint does not use this login, and the browser cookies are not accepted at `/mcp`.
+
+- `GET <BASE_PATH>/auth/login` redirects to Tunnus with the authorization code flow, PKCE (S256), a state and a nonce. The state, nonce and PKCE verifier sit in a signed, HttpOnly cookie that lasts 10 minutes and is cleared at the callback. The scope is `openid email`.
+- `GET <BASE_PATH>/auth/callback` checks the state, nonce and PKCE with `openid-client`, upserts the user row and creates a session. The session id is random, and the cookie holds only a signed `sid`. Sessions last 8 hours. Cookies are HttpOnly, `SameSite=Lax`, and `Secure` when `OIDC_REDIRECT_URI` is https.
+- `GET <BASE_PATH>/account` shows the signed-in email and a "Connected accounts" placeholder (phase 8 fills it). It sends `Cache-Control: no-store`, a CSP that allows no scripts, and `frame-ancestors 'none'`. Every dynamic value is HTML-escaped.
+- `POST <BASE_PATH>/auth/logout` signs out. It needs the per-session CSRF token from the account page, and the session cookie is `SameSite=Lax`. It deletes the session row, so a copy of the cookie stops working too. It does not sign the user out of Tunnus.
+- `POST <BASE_PATH>/auth/backchannel-logout` takes a form field `logout_token` (OpenID Connect Back-Channel Logout 1.0). The token must have an RS256 signature from the issuer's keys, `iss` equal to `OIDC_ISSUER`, `aud` containing `OIDC_CLIENT_ID`, a numeric `iat` at most 5 minutes old, the `http://schemas.openid.net/event/backchannel-logout` event, a `sub`, and a `jti`. It must not have a `nonce`, and a `jti` is accepted once. An `exp` is honoured when present. A token with only `sid` is refused, because sessions are keyed by `sub` (Tunnus sends `sub`). Answers: `200` when applied (also when the subject had no sessions), `400` for an invalid or replayed token, `503` when the issuer's keys cannot be fetched. Every answer carries `Cache-Control: no-store`.
+- A valid logout token deletes all browser sessions of its `sub` and drops the cached group lookups for that `sub`. A bearer token whose groups came from userinfo is then looked up again on its next call, so a revoked session is noticed there; a token that carries its own `groups` claim is not looked up. It does not revoke MCP access tokens, which remain valid until their own `exp`, and it does not delete connected accounts (phase 8 marks them suspended).
+
+Not done yet: RP-initiated logout (Tunnus's end-session endpoint), connected accounts and the provider flows (phase 8), and rate limits on the back-channel endpoint. The browser client must be registered at Tunnus as described in [docs/gateway-tunnus.md](../docs/gateway-tunnus.md), section 8.
+
 
 ### Proxy note: where the metadata document lives
 
@@ -225,7 +261,7 @@ Every `invoke_capability` call writes one line through the gateway logger at `in
 {"audit":"invoke","sub":"<user sub>","capability":"<serverId>.<toolName>","server":"<serverId>","outcome":"ok","durationMs":12}
 ```
 
-`outcome` is `ok`, `tool_error`, `denied`, `invalid`, `rate_limited`, `timeout` or `error`. `errorClass` is added when there is a failure: a fixed code such as `invalid_arguments`, `timeout`, `unavailable`, `downstream_error`, `cancelled`, `rate_limited` or `internal`. `server` is `null` for a denied or rate-limited call, where the server is not disclosed. Audit lines never contain arguments, results, tokens, emails or downstream messages. The capability id is the caller's id, at most 128 characters. Lines go to stdout (the JSON logger); retention is the log collector's job until the database arrives in phase 7 (`AUDIT_RETENTION_DAYS`).
+`outcome` is `ok`, `tool_error`, `denied`, `invalid`, `rate_limited`, `timeout` or `error`. `errorClass` is added when there is a failure: a fixed code such as `invalid_arguments`, `timeout`, `unavailable`, `downstream_error`, `cancelled`, `rate_limited` or `internal`. `server` is `null` for a denied or rate-limited call, where the server is not disclosed. Audit lines never contain arguments, results, tokens, emails or downstream messages. The capability id is the caller's id, at most 128 characters. Lines go to stdout (the JSON logger). With `DATABASE_URL` set, each event is also inserted into `audit_events` with the same fields (`account_id` is null for now), and rows older than `AUDIT_RETENTION_DAYS` (default 90) are purged daily (see [Database](#database)). A failed insert is logged by error class and never fails the call. The gateway's stdout log is still the log collector's job.
 
 ## Data held
 
@@ -234,13 +270,23 @@ The data below is what the gateway holds about a user today. Deployments should 
 | Data | Source | Where it lives | Kept for |
 |---|---|---|---|
 | `sub` | Verified access token | Request context; audit lines; per-user limit counters (in memory) | Audit lines stay in the log stream until the log collector deletes them. Limit counters are swept about once a minute once a user is idle, and lost on restart. |
-| `email` | Verified access token, when present | Request context only. Not written to the audit log, the limit counters or the group cache. | The request. The gateway shows it to no one today; the plan's account pages will use it for display. |
+| `email` | Verified access token, when present | Request context only. Not written to the audit log, the limit counters or the group cache. With the browser login: `users.email`, shown on the account page. | The request. With `DATABASE_URL` and the browser login, until the user row is deleted. |
 | `groups` | Verified access token, or Tunnus userinfo | Request context; a cache keyed by the SHA-256 of the token, in memory | 60 seconds per token. |
-| Audit line | Each `invoke_capability` call | Stdout, through the JSON logger | Until the log collector deletes it. The database table and `AUDIT_RETENTION_DAYS` arrive in phase 7. |
+| Audit line | Each `invoke_capability` call | Stdout, through the JSON logger; with `DATABASE_URL`, also `audit_events` | Stdout: until the log collector deletes it. Table: `AUDIT_RETENTION_DAYS`. |
 
 The audit line holds only the fields described in [Audit](#audit); it never holds arguments, results, tokens, email addresses, cookies or downstream messages. The gateway keeps no arguments or results anywhere. Downstream servers keep whatever their own policy says.
 
-Connected-account rows and provider tokens arrive with phases 7 to 9 and will be listed here when they do.
+Rows the gateway keeps in PostgreSQL, when `DATABASE_URL` is set:
+
+| Table | Personal data | Kept for |
+|---|---|---|
+| `users` | `sub`, `email` (display only), created time, last sign-in time, state | Until the user row is deleted. No deletion job exists yet. |
+| `browser_sessions` | `sid` (random, not personal), `sub` | 8 hours from sign-in, and removed at sign-out or back-channel logout. Expired rows are purged daily. |
+| `audit_events` | `sub`, capability id, server id, outcome, duration, error class. Never arguments, results or emails. | `AUDIT_RETENTION_DAYS`, default 90. |
+| `capability_pins` | None: tool names, server ids and schema hashes | Until the capability is removed by an administrator. |
+| `logout_jti` | Token id only | Until the token's expiry, then purged. |
+
+Cookies carry no personal data: the session cookie holds a signed random `sid`, and the login cookie holds a state, a nonce and a PKCE verifier for at most 10 minutes. Connected-account rows and provider tokens arrive with phase 8 and will be listed here when they do.
 
 ## Admin CLI
 
@@ -255,6 +301,10 @@ Connected-account rows and provider tokens arrive with phases 7 to 9 and will be
 | `gateway-admin refresh <server-id>` | Discover that server's tools now, ignoring back-off. |
 | `gateway-admin pending-approvals` | Capabilities that are `pending` or `changed`, with their status. |
 | `gateway-admin approve <capability-id>` | Re-pin a capability to its current hash, which makes it visible. |
+| `gateway-admin migrate` | Apply pending database migrations, reading `DATABASE_URL`. |
+| `gateway-admin purge` | Delete expired audit rows, logout token ids and browser sessions, reading `DATABASE_URL`. |
+
+`gateway-admin migrate` and `gateway-admin purge` do not use the admin API. They open `DATABASE_URL` directly (applying pending migrations first), and `purge` uses `AUDIT_RETENTION_DAYS`. Run them where the database is reachable.
 
 Exit codes: 0 success, 1 gateway or request failure (including a 401 or an unknown id), 2 usage or missing configuration.
 

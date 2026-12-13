@@ -35,7 +35,7 @@ export function parseGroupList(value) {
 }
 
 /** Validates an absolute URL the gateway trusts. https always; http only for private hosts with the insecure flag. */
-function trustedUrl(raw, name, env) {
+export function trustedUrl(raw, name, env) {
   let url;
   try {
     url = new URL(String(raw).trim());
@@ -57,7 +57,7 @@ function trustedUrl(raw, name, env) {
  * @param {{ env: NodeJS.ProcessEnv, basePath: string, logger: import('pino').Logger,
  *   options?: { now?: () => number, jwksMinRefreshMs?: number, groupCacheSeconds?: number, fetchImpl?: typeof fetch } }} deps
  * @returns {{ requireAuth: import('express').RequestHandler, metadataRoutePath: string,
- *   metadataHandler: import('express').RequestHandler }}
+ *   metadataHandler: import('express').RequestHandler, forgetSubject: (sub: string) => number }}
  */
 export function createOAuthGate({ env, basePath, logger, options = {} }) {
   if (!env.OIDC_ISSUER || !env.OIDC_ISSUER.trim()) throw new Error('AUTH_MODE=oauth requires OIDC_ISSUER');
@@ -166,5 +166,11 @@ export function createOAuthGate({ env, basePath, logger, options = {} }) {
   }
 
   // routePath is relative to BASE_PATH; the caller mounts it on the BASE_PATH router.
-  return { requireAuth, metadataRoutePath: METADATA_PATH, metadataHandler };
+  return {
+    requireAuth,
+    metadataRoutePath: METADATA_PATH,
+    metadataHandler,
+    /** Drops cached group lookups for a subject (back-channel logout). Returns the count removed. */
+    forgetSubject: (sub) => issuerClient.forgetSubject(sub),
+  };
 }

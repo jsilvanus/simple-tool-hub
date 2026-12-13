@@ -1,8 +1,11 @@
 #!/usr/bin/env node
-// gateway-admin: talks to a running gateway through its admin API (see README "Admin CLI").
+// gateway-admin: most commands talk to a running gateway through its admin API (see README "Admin CLI").
 // Reads GATEWAY_URL (the gateway base URL, including BASE_PATH) and GATEWAY_ADMIN_TOKEN.
+// migrate and purge work on the database directly and read DATABASE_URL.
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { openDatabase } from './db/index.js';
+import { parseRetentionDays, purgeExpired } from './db/retention.js';
 
 const USAGE = `Usage: gateway-admin <command>
 
@@ -10,13 +13,18 @@ const USAGE = `Usage: gateway-admin <command>
   refresh <server-id>       Discover one server's tools now
   pending-approvals         List capabilities waiting for approval
   approve <capability-id>   Approve a new or changed capability
+  migrate                   Apply pending database migrations (no gateway needed)
+  purge                     Delete audit rows past retention and expired logout tokens (no gateway needed)
 
 Environment:
   GATEWAY_URL           Gateway base URL, including BASE_PATH (e.g. https://tools.example/gateway)
-  GATEWAY_ADMIN_TOKEN   The gateway's GATEWAY_ADMIN_TOKEN`;
+  GATEWAY_ADMIN_TOKEN   The gateway's GATEWAY_ADMIN_TOKEN
+  DATABASE_URL          For migrate and purge
+  AUDIT_RETENTION_DAYS  For purge, default 90`;
 
 /** Command name -> number of positional arguments it takes. */
-const COMMANDS = { servers: 0, refresh: 1, 'pending-approvals': 0, approve: 1 };
+const COMMANDS = { servers: 0, refresh: 1, 'pending-approvals': 0, approve: 1, migrate: 0, purge: 0 };
+const DATABASE_COMMANDS = new Set(['migrate', 'purge']);
 
 /** @param {string[]} headers @param {string[][]} rows */
 export function formatTable(headers, rows) {
@@ -26,13 +34,63 @@ export function formatTable(headers, rows) {
 }
 
 /**
+ * migrate and purge: open the database (which applies pending migrations), then act. Errors name the
+ * error code only, so a connection string never reaches the output.
+ * @param {string} command
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ out: (s: string) => void, err: (s: string) => void, openDb: (url: string) => ReturnType<typeof openDatabase> }} io
+ * @returns {Promise<number>}
+ */
+async function runDatabaseCommand(command, env, { out, err, openDb }) {
+  const url = (env.DATABASE_URL ?? '').trim();
+  if (!url) {
+    err('DATABASE_URL must be set');
+    return 2;
+  }
+  let retentionDays;
+  if (command === 'purge') {
+    try {
+      retentionDays = parseRetentionDays(env);
+    } catch (e) {
+      err(/** @type {Error} */ (e).message);
+      return 2;
+    }
+  }
+  let db;
+  try {
+    db = await openDb(url);
+  } catch (e) {
+    err(`could not use the database (${/** @type {any} */ (e)?.code ?? 'error'})`);
+    return 1;
+  }
+  try {
+    if (command === 'migrate') {
+      out(db.applied.length === 0 ? 'database is up to date' : `applied ${db.applied.join(', ')}`);
+    } else {
+      const counts = await purgeExpired(db.pool, { retentionDays: /** @type {number} */ (retentionDays) });
+      out(`purged ${counts.auditEvents} audit events and ${counts.logoutJtis} logout tokens (retention ${retentionDays} days)`);
+    }
+    return 0;
+  } catch (e) {
+    err(`${command} failed (${/** @type {any} */ (e)?.code ?? 'error'})`);
+    return 1;
+  } finally {
+    await db.close();
+  }
+}
+
+/**
  * Runs one admin command. Returns the process exit code: 0 success, 1 gateway or request failure,
  * 2 usage or configuration error.
  * @param {string[]} argv
- * @param {{ env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch, out?: (s: string) => void, err?: (s: string) => void }} [io]
+ * @param {{ env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch, out?: (s: string) => void, err?: (s: string) => void,
+ *   openDb?: (url: string) => ReturnType<typeof openDatabase> }} [io]
  * @returns {Promise<number>}
  */
-export async function run(argv, { env = process.env, fetchImpl = globalThis.fetch, out = console.log, err = console.error } = {}) {
+export async function run(argv, {
+  env = process.env, fetchImpl = globalThis.fetch, out = console.log, err = console.error,
+  openDb = (url) => openDatabase({ url }),
+} = {}) {
   const [command, ...args] = argv;
   if (command === '--help' || command === '-h') {
     out(USAGE);
@@ -42,6 +100,7 @@ export async function run(argv, { env = process.env, fetchImpl = globalThis.fetc
     err(USAGE);
     return 2;
   }
+  if (DATABASE_COMMANDS.has(command)) return runDatabaseCommand(command, env, { out, err, openDb });
   const base = (env.GATEWAY_URL ?? '').trim().replace(/\/+$/, '');
   const token = env.GATEWAY_ADMIN_TOKEN ?? '';
   if (!base || !token) {

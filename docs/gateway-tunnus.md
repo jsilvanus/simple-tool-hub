@@ -139,7 +139,87 @@ groups to return. With `GATEWAY_GROUPS` set, such a user gets `403`.
 5. A test login yields a token whose `aud` is the gateway URL and whose `groups` claim is present.
    `gateway/test/e2e/run.js` performs that check against a real Tunnus.
 
-## 7. Gaps
+## 7. Subject identifiers (`sub`)
+
+Tunnus does not pseudonymise `sub` per client. It has no `subjectTypes` setting and no pairwise mapping:
+`findAccount` in `src/oidc/provider.js` returns the account's internal user id as `sub`, and the same id
+goes into every ID token, access token and logout token. The gateway's MCP access tokens and its browser
+login therefore carry the same `sub` for the same person. The gateway relies on that: sessions, audit rows and
+the group cache are keyed by `sub`.
+
+Consequence: if Tunnus ever starts pairwise subjects, the browser client and the MCP resource will see different
+`sub` values, and the gateway must then map them through a stable claim, not through email.
+
+## 8. The browser client and back-channel logout (gateway account pages)
+
+The gateway's account pages are a second, confidential client, separate from the AI clients in section 3.
+It signs users in with the authorization code flow and PKCE (S256). The gateway verifies the ID token with
+`openid-client`. It does not use the access token, so it needs no `resource`.
+
+### 8.1 Client settings
+
+Register it as a seeded client (`CLIENTS_FILE` or the admin API). The values follow from the gateway's
+behaviour (`gateway/src/account/index.js`, `gateway/src/auth/browser-oidc.js`):
+
+```json
+{
+  "client_id": "gateway-browser",
+  "client_secret": "${GATEWAY_BROWSER_CLIENT_SECRET}",
+  "token_endpoint_auth_method": "client_secret_post",
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "redirect_uris": ["https://gateway.example.org/gateway/auth/callback"],
+  "backchannel_logout_uri": "https://gateway.example.org/gateway/auth/backchannel-logout",
+  "first_party": true
+}
+```
+
+- `token_endpoint_auth_method`: the gateway sends the secret in the form body (`client_secret_post`).
+- `grant_types`: only `authorization_code`. The gateway does not use refresh tokens.
+- `redirect_uris`: the gateway's `OIDC_REDIRECT_URI`, exactly.
+- `backchannel_logout_uri`: `https` is required (Tunnus accepts `http` only for `localhost` or `127.0.0.1`).
+  Tunnus posts to it with a 5-second timeout and treats any non-2xx answer as a failure.
+- `first_party: true`: no consent screen for the gateway's own sign-in (as for other first-party clients).
+- `allowed_resources`: not needed. The browser client does not request a resource.
+- `backchannel_logout_session_required`: leave unset. Tunnus stores this flag but does not read it when it
+  sends logout tokens, and its logout tokens never carry `sid`.
+- `always_include_groups`: not needed. The browser login reads only `sub` and `email`.
+
+The gateway requests the scope `openid email`. Tunnus returns `email` for that scope (`src/oidc/provider.js`).
+
+### 8.2 Logout token
+
+Tunnus signs a logout token with its active key (RS256, `kid` in the header). Its payload (`src/oidc/backchannel.js`):
+
+- `iss` (the issuer, no trailing slash), `aud` (the client id), `sub` (the account id), `iat`, `jti`;
+- `events`, with `http://schemas.openid.net/event/backchannel-logout` set to `{}`. For a revoked app, Tunnus also
+  sets `https://tunnus.fi/event/mcp-revoke`, which the gateway ignores;
+- no `exp`, no `sid`, no `nonce`.
+
+The gateway accepts such a token when its `iat` is at most 5 minutes old, and keeps the `jti` for 6 minutes
+(`LOGOUT_TOKEN_MAX_AGE_SECONDS`, `CLOCK_SKEW_SECONDS` in `gateway/src/auth/backchannel.js`). The
+form field is `logout_token`, posted as `application/x-www-form-urlencoded`.
+
+### 8.3 When Tunnus sends it
+
+Tunnus dispatches back-channel logout in three places, and only these:
+
+1. A user revokes the gateway in their Tunnus account page. Tunnus sends one logout token for that client.
+2. An administrator disables the user. Tunnus revokes the user's sessions and sends a logout token to every client
+   with a grant for them (`dispatchAllBackchannelLogouts`, reason `admin_disabled`).
+3. The automatic disable job, which does the same as 2.
+
+Tunnus does not send it on sign-out from Tunnus, or on an RP-initiated logout. A gateway browser session that
+the user ends in Tunnus alone therefore stays valid until it expires (8 hours) or the user signs out at the gateway.
+
+### 8.4 What the gateway does with it
+
+`POST <BASE_PATH>/auth/backchannel-logout` answers `200` when the token is applied, `400` when it is invalid or
+replayed, and `503` when the issuer's keys cannot be fetched. On success it deletes that `sub`'s browser sessions and
+drops its cached group lookups. Access tokens already issued remain valid until their own expiry. See
+`gateway/README.md`, "Account pages and browser login".
+
+## 9. Gaps
 
 - CIMD metadata hosts cannot be on loopback or a private network, and Tunnus has no allow-list of
   metadata hosts.
@@ -149,7 +229,10 @@ groups to return. With `GATEWAY_GROUPS` set, such a user gets `403`.
 - The gateway's `/.well-known/oauth-protected-resource/mcp` document is served under `BASE_PATH`.
   AI clients find it through the `resource_metadata` parameter of the `WWW-Authenticate` challenge,
   which the gateway sends on every `401`. See the proxy note in `gateway/README.md`.
-- Back-channel logout to the gateway (`backchannel_logout_uri`) is implemented by Tunnus for seeded
-  clients, but the gateway's endpoint arrives in phase 7.
+- Tunnus sends back-channel logout to the gateway only in the three cases in section 8.3. It does not
+  send it when a user signs out of Tunnus or when a relying party logs out through Tunnus's end-session endpoint.
 - Tunnus's connected-services API for showing a user's gateway grants is planned in the Tunnus
   repository and is not available yet.
+- Tunnus does not send back-channel logout on sign-out or RP-initiated logout (section 8.3).
+- `backchannel_logout_session_required` is stored but not used by Tunnus.
+- Tunnus has no pairwise subject identifiers (section 7). A change there would need a mapping in the gateway.

@@ -296,14 +296,28 @@ export function translateFailure(err, { callerAborted, timedOut, timeoutMs }) {
  *   limiter: ReturnType<typeof import('./limits.js').createUserLimiter>,
  *   logger?: { info: Function, warn: Function, error: Function, debug?: Function },
  *   now?: () => number,
+ *   auditStore?: { insert(event: object): Promise<void> },
  * }} deps
  */
 export function createInvoker({
-  catalogue, manager, config, limiter, logger = pino({ level: 'silent' }), now = () => Date.now(),
+  catalogue, manager, config, limiter, logger = pino({ level: 'silent' }), now = () => Date.now(), auditStore,
 }) {
   /** @type {Map<string, import('./config.js').ServerLimits>} */
   const limitsByServer = new Map(config.servers.map((server) => [server.id, server.limits]));
   const validators = createValidatorCache();
+
+  /**
+   * One audit event: a stdout line always, and a database row when a store is configured. Storage
+   * errors are logged by class and never fail the call.
+   * @param {Parameters<typeof auditInvoke>[1]} event
+   */
+  function emit(event) {
+    auditInvoke(logger, event);
+    if (auditStore) {
+      const row = { ...event, sub: event.sub === ANONYMOUS_KEY ? null : event.sub };
+      auditStore.insert(row).catch(() => logger.error({ errorClass: 'audit_write' }, 'audit row not stored'));
+    }
+  }
 
   /**
    * Runs one invocation after the rate limit has been passed.
@@ -401,12 +415,12 @@ export function createInvoker({
         const message = slot.reason === 'concurrency'
           ? 'too many calls in progress for this user; wait for them to finish'
           : 'too many calls this minute for this user; try again shortly';
-        auditInvoke(logger, { sub, capability, server: null, outcome: 'rate_limited', durationMs: now() - started, errorClass: 'rate_limited' });
+        emit({ sub, capability, server: null, outcome: 'rate_limited', durationMs: now() - started, errorClass: 'rate_limited' });
         return toolError('rate_limited', message);
       }
       try {
         const done = await perform(input);
-        auditInvoke(logger, {
+        emit({
           sub,
           capability,
           server: done.server,
@@ -418,7 +432,7 @@ export function createInvoker({
       } catch (err) {
         // perform() catches downstream failures; anything else is a gateway bug, logged by class only.
         logger.error({ errorClass: 'internal', err: /** @type {any} */ (err)?.name ?? 'Error' }, 'invoke failed');
-        auditInvoke(logger, { sub, capability, server: null, outcome: 'error', durationMs: now() - started, errorClass: 'internal' });
+        emit({ sub, capability, server: null, outcome: 'error', durationMs: now() - started, errorClass: 'internal' });
         return toolError('downstream_error', 'the call failed');
       } finally {
         slot.release();

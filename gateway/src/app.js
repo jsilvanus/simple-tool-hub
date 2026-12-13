@@ -14,6 +14,7 @@ import { registerCapabilityTools, registerDirectTools, TOOLS_LIST_CACHE_HINT } f
 import { createAdminRouter } from './admin/api.js';
 import { createInvoker, parseInvokeLimits } from './invoke.js';
 import { createUserLimiter } from './limits.js';
+import { createAccountRouter } from './account/index.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
 
@@ -44,10 +45,14 @@ export function normalizeBasePath(value) {
  * @param {import('./catalogue/index.js').Catalogue} [deps.catalogue]
  *   Capability catalogue behind search_capabilities and describe_capability. Required with `manager`,
  *   because the caller must feed it from the manager's onToolsChanged. Without a manager it is built empty.
+ * @param {import('./db/index.js').Database | null} [deps.db]
+ *   Database handle when DATABASE_URL is set. Enables audit rows and, with the browser-login settings,
+ *   the account pages and back-channel logout (src/account/index.js).
  * @returns {import('express').Express}
  */
 export function createApp({
   config, env = process.env, logger = pino({ level: 'silent' }), authOptions, configureServer, manager, catalogue: suppliedCatalogue,
+  db = null,
 }) {
   const authMode = env.AUTH_MODE || 'none';
   if (authMode !== 'none' && authMode !== 'oauth') {
@@ -75,6 +80,7 @@ export function createApp({
     config,
     logger,
     limiter: createUserLimiter(parseInvokeLimits(env)),
+    auditStore: db?.audit,
   });
 
   const app = express();
@@ -82,9 +88,10 @@ export function createApp({
   app.set('trust proxy', true);
   app.use(pinoHttp({
     logger: logger.child({}, { redact: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]'] }),
-    // Only the request line and status are logged; bodies and headers are never serialised.
+    // Only the request method, path (no query string) and status are logged; bodies and headers never are.
     serializers: {
-      req: (req) => ({ id: req.id, method: req.method, url: req.url }),
+      // The path only: a query string can carry an authorization code or state (/auth/callback).
+      req: (req) => ({ id: req.id, method: req.method, url: String(req.url).split('?')[0] }),
       res: (res) => ({ statusCode: res.statusCode }),
     },
   }));
@@ -151,6 +158,11 @@ export function createApp({
   if (adminToken) {
     r.use('/admin', createAdminRouter({ token: adminToken, manager, catalogue, logger }));
   }
+  // Browser login and account pages: only with DATABASE_URL and the browser-login settings.
+  const account = createAccountRouter({
+    env, basePath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0,
+  });
+  if (account) r.use(account);
   if (gate) {
     r.get(gate.metadataRoutePath, gate.metadataHandler);
     // requireAuth sets req.auth; toNodeHandler forwards it to the MCP handler as authInfo.

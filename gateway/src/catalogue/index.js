@@ -1,9 +1,11 @@
-// Capability catalogue: sanitised tool records, in-memory pins and per-user visibility.
-// See docs/mcp-gateway-plan.md section 3. Pins live in memory until phase 7 moves them to the database.
+// Capability catalogue: sanitised tool records, pins and per-user visibility.
+// See docs/mcp-gateway-plan.md section 3. Pins are kept in memory and written through to a pin store
+// (memory, or the database when DATABASE_URL is set). Call load() before serving so pins survive restarts.
 import pino from 'pino';
 import { isVisibleTo } from './filter.js';
 import { rankCapabilities } from './search.js';
 import { sanitizeTool, summaryOf } from './sanitize.js';
+import { createMemoryPinStore } from '../db/stores.js';
 
 export { isVisibleTo, globMatches } from './filter.js';
 export { rankCapabilities } from './search.js';
@@ -47,6 +49,7 @@ export { sanitizeTool, summaryOf } from './sanitize.js';
  *   logger?: { info: Function, warn: Function, debug?: Function, error?: Function },
  *   isAvailable?: (serverId: string) => boolean,
  *   now?: () => number,
+ *   pinStore?: import('../db/stores.js').PinStore,
  * }} deps
  */
 export function createCatalogue({
@@ -54,11 +57,14 @@ export function createCatalogue({
   logger = pino({ level: 'silent' }),
   isAvailable = () => true,
   now = () => Date.now(),
+  pinStore = createMemoryPinStore(),
 }) {
   /** @type {Map<string, import('../config.js').ServerConfig>} */
   const servers = new Map(config.servers.map((server) => [server.id, server]));
-  /** @type {Map<string, { approvedHash: string | null }>} */
+  /** @type {Map<string, { serverId: string, approvedHash: string | null, firstSeen: string }>} */
   const pins = new Map();
+  /** Pending pin writes, applied in order. Errors are logged and the in-memory state stays authoritative. */
+  let writes = Promise.resolve();
   /** @type {Map<string, any>} */
   const records = new Map();
   /** Servers that have completed at least one successful discovery. */
@@ -78,6 +84,29 @@ export function createCatalogue({
         logger.error({ err: String(/** @type {any} */ (err)?.message ?? err) }, 'catalogue listener failed');
       }
     }
+  }
+
+  /** Queues a write of one pin to the pin store. */
+  function persist(capabilityId) {
+    const pin = pins.get(capabilityId);
+    if (!pin) return;
+    const snapshot = { capabilityId, serverId: pin.serverId, approvedHash: pin.approvedHash, firstSeen: pin.firstSeen };
+    writes = writes
+      .then(() => pinStore.save(snapshot))
+      .catch((err) => logger.error({ capability: capabilityId, err: String(/** @type {any} */ (err)?.message ?? err) }, 'pin write failed'));
+  }
+
+  /**
+   * Loads pins from the pin store. Servers that already have pins count as primed, so a tool that
+   * appears after a restart is pending rather than auto-approved by a "first discovery".
+   */
+  async function load() {
+    const rows = await pinStore.loadAll();
+    for (const row of rows) {
+      pins.set(row.capabilityId, { serverId: row.serverId, approvedHash: row.approvedHash, firstSeen: row.firstSeen });
+      if (servers.has(row.serverId)) primed.add(row.serverId);
+    }
+    logger.info({ pins: rows.length }, 'capability pins loaded');
   }
 
   /** @param {string} serverId @returns {Readiness} */
@@ -145,10 +174,12 @@ export function createCatalogue({
       let pin = pins.get(capability.id);
       if (!pin) {
         const pending = !firstDiscovery && server.requireApproval;
-        pin = { approvedHash: pending ? null : capability.schemaHash };
+        pin = { serverId, approvedHash: pending ? null : capability.schemaHash, firstSeen: discoveredAt };
         pins.set(capability.id, pin);
+        persist(capability.id);
       } else if (pin.approvedHash !== null && pin.approvedHash !== capability.schemaHash && server.trustUpdates) {
         pin.approvedHash = capability.schemaHash;
+        persist(capability.id);
         logger.info({ capability: capability.id }, 'capability re-pinned (trustUpdates)');
       }
 
@@ -252,7 +283,10 @@ export function createCatalogue({
     const record = records.get(capabilityId);
     if (!record) return null;
     const pin = pins.get(capabilityId);
-    if (pin) pin.approvedHash = record.schemaHash;
+    if (pin) {
+      pin.approvedHash = record.schemaHash;
+      persist(capabilityId);
+    }
     const wasApproved = record.status === 'approved';
     record.status = 'approved';
     logger.info({ capability: capabilityId }, 'capability approved');
@@ -262,6 +296,9 @@ export function createCatalogue({
 
   return {
     ingest,
+    load,
+    /** Resolves once every pin write queued so far has finished. */
+    flush: () => writes,
     /** Counter of catalogue changes since start; a change is any ingest that moved the records. */
     get version() {
       return version;

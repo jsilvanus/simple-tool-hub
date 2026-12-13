@@ -24,6 +24,22 @@ export function createIssuerClient({
   let pendingKeys = null;
   const groupCache = new Map(); // sha256(token) -> { groups, sub, expires }
 
+  /**
+   * Drops every cached group lookup for one subject (used when a back-channel logout arrives).
+   * Returns the number of entries removed.
+   * @param {string} sub
+   */
+  function forgetSubject(sub) {
+    let removed = 0;
+    for (const [key, entry] of groupCache) {
+      if (entry.sub === sub) {
+        groupCache.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   /** Fetch a URL and parse JSON; any failure is an upstream outage, not a client error. */
   async function getJson(url, init) {
     let res;
@@ -94,10 +110,10 @@ export function createIssuerClient({
     const info = await getJson(d.userinfo_endpoint, { headers: { authorization: `Bearer ${token}` } });
     if (info.sub !== undefined && info.sub !== expectedSub) throw new AuthError('invalid_token', 'userinfo subject mismatch');
     const groups = Array.isArray(info.groups) ? info.groups.map(String) : [];
-    groupCache.set(key, { groups, expires: now() + groupCacheSeconds * 1000 });
+    groupCache.set(key, { groups, sub: expectedSub, expires: now() + groupCacheSeconds * 1000 });
     if (groupCache.size > MAX_GROUP_CACHE_ENTRIES) groupCache.delete(groupCache.keys().next().value);
     return groups;
   }
 
-  return { discovery, getKeys, groupsFor };
+  return { discovery, getKeys, groupsFor, forgetSubject };
 }

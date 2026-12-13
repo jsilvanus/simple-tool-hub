@@ -1,0 +1,70 @@
+// Server-rendered account pages. No scripts, one stylesheet block, and every dynamic value escaped.
+
+/** Headers for every account page and the sign-in redirects. */
+export const PAGE_HEADERS = Object.freeze({
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'X-Frame-Options': 'DENY',
+  'Cache-Control': 'no-store',
+});
+
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/** @param {unknown} value */
+export function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ESCAPES[/** @type {keyof typeof ESCAPES} */ (c)]);
+}
+
+const STYLE = `body{font-family:system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
+main{max-width:34rem;margin:4rem auto;background:#fff;border-radius:8px;padding:2rem;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+h1{font-size:1.4rem;margin-top:0}h2{font-size:1.05rem}
+button{font:inherit;padding:.5rem 1rem;border-radius:6px;border:1px solid #1d2330;background:#1d2330;color:#fff;cursor:pointer}
+a{color:#1d4ed8}ul{padding-left:1.2rem}`;
+
+/** @param {string} title @param {string} body */
+function layout(title, body) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${esc(title)}</title>
+<style>${STYLE}</style>
+</head>
+<body>
+<main>
+${body}
+</main>
+</body>
+</html>
+`;
+}
+
+/** @param {{ basePath: string }} options */
+export function signedOutPage({ basePath }) {
+  return layout('Account', `<h1>Gateway account</h1>
+<p>You are not signed in.</p>
+<p><a href="${esc(basePath)}/auth/login">Sign in with Tunnus</a></p>`);
+}
+
+/**
+ * @param {{ basePath: string, email: string | null, csrf: string }} options
+ */
+export function accountPage({ basePath, email, csrf }) {
+  return layout('Account', `<h1>Gateway account</h1>
+<p>Signed in as <strong>${esc(email ?? 'no email address on record')}</strong>.</p>
+<h2>Connected accounts</h2>
+<p>No connected accounts yet.</p>
+<h2>Sign out</h2>
+<form method="post" action="${esc(basePath)}/auth/logout">
+<input type="hidden" name="csrf" value="${esc(csrf)}">
+<button type="submit">Sign out</button>
+</form>`);
+}
+
+/** @param {{ title: string, text: string, basePath: string }} options */
+export function messagePage({ title, text, basePath }) {
+  return layout(title, `<h1>${esc(title)}</h1>
+<p>${esc(text)}</p>
+<p><a href="${esc(basePath)}/account">Back to the account page</a></p>`);
+}
