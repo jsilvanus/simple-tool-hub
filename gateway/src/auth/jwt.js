@@ -34,17 +34,16 @@ export function decodeJwt(token) {
 }
 
 /**
- * Verify signature, algorithm, issuer, audience and time window. Returns the payload.
+ * Checks the algorithm and the RS256 signature of a decoded JWS against the issuer's JWKS.
  * `getKeys({ refresh })` resolves to the JWKS `keys` array; it is asked for a refresh once when
- * the token's `kid` is not in the cached set (key rotation).
+ * the token's `kid` is not in the cached set (key rotation). Shared by access tokens and
+ * back-channel logout tokens (src/auth/backchannel.js).
  *
- * @param {string} token
- * @param {{ issuer: string, audience: string, getKeys: (opts?: { refresh?: boolean }) => Promise<any[]>,
- *   now?: number }} options  `now` is epoch milliseconds
- * @returns {Promise<Record<string, any>>}
+ * @param {{ header: Record<string, any>, signingInput: string, signature: Buffer }} jws
+ * @param {(opts?: { refresh?: boolean }) => Promise<any[]>} getKeys
+ * @returns {Promise<void>} resolves when the signature is valid; throws AuthError otherwise
  */
-export async function verifyAccessToken(token, { issuer, audience, getKeys, now = Date.now() }) {
-  const { header, payload, signingInput, signature } = decodeJwt(token);
+export async function verifyRs256Signature({ header, signingInput, signature }, getKeys) {
   if (header.alg !== 'RS256') throw new AuthError('invalid_token', 'unsupported alg');
 
   const findKey = (keys) => keys.find((k) => k && k.kid === header.kid && k.kty === 'RSA'
@@ -61,6 +60,20 @@ export async function verifyAccessToken(token, { issuer, audience, getKeys, now 
   }
   const ok = createVerify('RSA-SHA256').update(signingInput).end().verify(key, signature);
   if (!ok) throw new AuthError('invalid_token', 'bad signature');
+}
+
+/**
+ * Verify signature, algorithm, issuer, audience and time window. Returns the payload.
+ * `getKeys({ refresh })` resolves to the JWKS `keys` array; see verifyRs256Signature.
+ *
+ * @param {string} token
+ * @param {{ issuer: string, audience: string, getKeys: (opts?: { refresh?: boolean }) => Promise<any[]>,
+ *   now?: number }} options  `now` is epoch milliseconds
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function verifyAccessToken(token, { issuer, audience, getKeys, now = Date.now() }) {
+  const { header, payload, signingInput, signature } = decodeJwt(token);
+  await verifyRs256Signature({ header, signingInput, signature }, getKeys);
 
   if (payload.iss !== issuer) throw new AuthError('invalid_token', 'wrong issuer');
   const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];

@@ -30,12 +30,21 @@ services:
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       # Named by gateway.config.js (auth.valueEnv / auth.clientSecretEnv); placeholder names.
       EXAMPLE_DOWNSTREAM_TOKEN: ${EXAMPLE_DOWNSTREAM_TOKEN:-}
+      # Optional database and browser login (README "Database" and "Account pages"). Leave all of these
+      # unset to run without them. The browser login needs every setting below, plus DATABASE_URL.
+      # DATABASE_URL: postgres://gateway:${GATEWAY_DB_PASSWORD}@db.example.org:5432/gateway
+      # AUDIT_RETENTION_DAYS: "90"
+      # SESSION_SECRET: ${SESSION_SECRET:-}
+      # OIDC_CLIENT_ID: gateway-browser
+      # OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      # OIDC_REDIRECT_URI: https://gateway.example.org/gateway/auth/callback
     networks:
       - proxy
     labels:
       - traefik.enable=true
       - traefik.docker.network=proxy
-      - traefik.http.routers.gateway.rule=Host(`gateway.example.org`) && (PathPrefix(`/gateway/mcp`) || PathPrefix(`/gateway/.well-known/oauth-protected-resource`))
+      # /account and /auth are the browser login pages (only served when the browser login is configured).
+      - traefik.http.routers.gateway.rule=Host(`gateway.example.org`) && (PathPrefix(`/gateway/mcp`) || PathPrefix(`/gateway/.well-known/oauth-protected-resource`) || PathPrefix(`/gateway/account`) || PathPrefix(`/gateway/auth`))
       - traefik.http.routers.gateway.entrypoints=websecure
       - traefik.http.routers.gateway.tls.certresolver=letsencrypt
       - traefik.http.services.gateway.loadbalancer.server.port=3000
