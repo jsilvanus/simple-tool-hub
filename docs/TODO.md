@@ -47,59 +47,19 @@
 
 ## Proposed MCP Gateway extension
 
-This is a plan for a separate gateway service in the Tool Hub ecosystem, not a task to turn the existing portal into an MCP server. See [docs/mcp-gateway-plan.md](mcp-gateway-plan.md) for architecture, rationale, security requirements and stage descriptions.
+A separate gateway service in this repository (`gateway/`), not a change to the portal. Architecture, risks and phase scopes: [docs/mcp-gateway-plan.md](mcp-gateway-plan.md). One pull request per phase. Phases 1–6 are the MVP.
 
-### Stage 0: protocol and threat model
-- [ ] Specify and version the capability-provider discovery/description/execution contract.
-- [ ] Define stable capability identifiers and source-provider routing metadata.
-- [ ] Specify user-bound OAuth browser hand-off, callback and retry semantics.
-- [ ] Define provider-token encryption, key management and rotation.
-- [ ] Define gateway group permissions and per-capability authorization checks.
-- [ ] Define audit events, retention and sensitive-data exclusions.
-
-### Stage 1: gateway foundation
-- [ ] Create a separate MCP Gateway service and deployment.
-- [ ] Implement Tunnus OIDC authentication for gateway users.
-- [ ] Implement administrator-managed downstream server registry.
-- [ ] Implement downstream MCP client manager (STDIO and Streamable HTTP).
-- [ ] Discover ordinary downstream MCP tools and input schemas.
-- [ ] Add health checks, structured logs and basic metrics.
-
-### Stage 2: generic discovery and routing
-- [ ] Implement persistent capability registry.
-- [ ] Implement generic capability search.
-- [ ] Implement capability description and schema retrieval.
-- [ ] Implement schema-validated generic invocation.
-- [ ] Route invocations to the owning downstream MCP server.
-- [ ] Enforce gateway permissions on both discovery and invocation.
-- [ ] Add fixture-server integration tests.
-
-### Stage 3: connected accounts
-- [ ] Implement per-gateway-user provider account records.
-- [ ] Implement downstream provider OAuth flows and secure callbacks.
-- [ ] Encrypt and store provider tokens; implement refresh and expiry handling.
-- [ ] Support multiple accounts per provider and explicit account selection.
-- [ ] Implement connect, reauthorize and disconnect lifecycle.
-- [ ] Implement a human-facing browser account-management / authorization hand-off.
-
-### Stage 4: capability providers
-- [ ] Implement the versioned capability-provider contract.
-- [ ] Discover and cache provider-owned capabilities.
-- [ ] Preserve provider ownership and route descriptions/invocations to the provider.
-- [ ] Include connected-account readiness in user-specific discovery.
-- [ ] Revalidate authorization and prerequisites at execution time.
-- [ ] Add fixture-provider and nested-discovery end-to-end tests.
-
-### Stage 5: Tunnus and portal integration
-- [ ] Review the Tunnus connected-integrations proposal and agree the metadata contract.
-- [ ] Implement authenticated gateway-to-Tunnus connection-state reporting if required.
-- [ ] Ensure Tunnus stores metadata only, never provider OAuth tokens.
-- [ ] Add Tool Hub guide/link entries for gateway access and account management.
-- [ ] Keep portal deployment and gateway deployment independently configurable.
-
-### Later / explicitly deferred
-- [ ] Dedicated group-specific MCP endpoints or curated tool sets.
-- [ ] Semantic search / vector retrieval (only if catalogue scale warrants it).
-- [ ] Deeper recursive provider nesting.
-- [ ] Code Mode, MCP Apps, file staging and advanced workflow orchestration.
-- [ ] Replicas / high availability and advanced observability.
+- [ ] 1. Scaffold `gateway/` package (config, health, metrics, Dockerfile, CI)
+- [ ] 2. Gateway authentication: RFC 9728 metadata, Tunnus JWT verification, groups
+- [ ] 3. Downstream Streamable HTTP client manager; none / header / client_credentials auth
+- [ ] 4. Capability catalogue, metadata sanitising and pinning, search and describe
+- [ ] 5. Invoke: permission re-check, schema validation, limits, audit log
+- [ ] 6. Packaging, Tunnus guide, live end-to-end test, image publish
+- [ ] 7. PostgreSQL, browser sign-in, back-channel logout, audit table
+- [ ] 8. Connected accounts: provider OAuth, encrypted tokens, account page
+- [ ] 9. Readiness and OAuth hand-off (URL elicitation, fallbacks, account selection)
+- [ ] 10. Tunnus as downstream provider (spike first)
+- [ ] 11. Capability-provider contract v1 (spec first)
+- [ ] 12. Direct tool mode and list-change subscriptions
+- [ ] 13. STDIO downstream transport (only when needed)
+- [ ] 14. Tunnus connected-services reporting and portal guide (needs Tunnus API)
