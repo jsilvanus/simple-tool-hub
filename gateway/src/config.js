@@ -1,0 +1,307 @@
+import net from 'node:net';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+/**
+ * Gateway configuration: an ESM file named by GATEWAY_CONFIG whose default export is
+ * `{ servers: [...] }`. Secrets are never stored in the file, only the names of env vars.
+ *
+ * @typedef {{ type: 'http', url: string }} HttpTransport
+ * @typedef {{ mode: 'none' }
+ *   | { mode: 'header', name: string, valueEnv: string }
+ *   | { mode: 'client_credentials', tokenUrl: string | null, issuer: string | null, clientId: string,
+ *       clientSecretEnv: string, resource: string | null, scope: string | null }} ServerAuth
+ * @typedef {{ allow: string[], deny: string[], groups: Record<string, string[]> }} ToolFilter
+ * @typedef {{ readOnly: boolean, allowDestructive: boolean }} ServerPolicy
+ * @typedef {{ timeoutMs: number, maxResultBytes: number }} ServerLimits
+ * @typedef {{ id: string, title: string, description: string, enabled: boolean, transport: HttpTransport,
+ *   groups: string[], auth: ServerAuth, tools: ToolFilter, policy: ServerPolicy, limits: ServerLimits,
+ *   capabilityProvider: boolean, trustUpdates: boolean, requireApproval: boolean }} ServerConfig
+ * @typedef {{ servers: ServerConfig[] }} GatewayConfig
+ */
+
+const ID_RE = /^[a-z0-9-]+$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
+
+const TOP_KEYS = ['servers'];
+const SERVER_KEYS = [
+  'id', 'title', 'description', 'enabled', 'transport', 'groups', 'auth', 'tools', 'policy', 'limits',
+  'capabilityProvider', 'trustUpdates', 'requireApproval',
+];
+
+function fail(msg) {
+  throw new Error(`Invalid gateway config: ${msg}`);
+}
+
+/** @param {any} v */
+function isObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * @param {any} obj
+ * @param {string[]} allowed
+ * @param {string} where
+ */
+function checkKeys(obj, allowed, where) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) fail(`${where} has unknown key "${key}"`);
+  }
+}
+
+/** @param {any} v @param {string} where */
+function requireObject(v, where) {
+  if (!isObject(v)) fail(`${where} must be an object`);
+  return v;
+}
+
+/** @param {any} v @param {string} where */
+function requireString(v, where) {
+  if (typeof v !== 'string' || v.trim() === '') fail(`${where} must be a non-empty string`);
+  return v;
+}
+
+/** @param {any} v @param {string} where */
+function optionalString(v, where) {
+  if (v === undefined) return null;
+  return requireString(v, where);
+}
+
+/** @param {any} v @param {boolean} fallback @param {string} where */
+function optionalBool(v, fallback, where) {
+  if (v === undefined) return fallback;
+  if (typeof v !== 'boolean') fail(`${where} must be true or false`);
+  return v;
+}
+
+/** @param {any} v @param {number} fallback @param {string} where */
+function optionalPositiveInt(v, fallback, where) {
+  if (v === undefined) return fallback;
+  if (!Number.isInteger(v) || v <= 0) fail(`${where} must be a positive integer`);
+  return v;
+}
+
+/** @param {any} v @param {string} where @returns {string[]} */
+function stringList(v, where) {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) fail(`${where} must be an array`);
+  return v.map((item, i) => requireString(item, `${where}[${i}]`));
+}
+
+/** True for loopback, RFC 1918, link-local and unique-local addresses, and localhost names. */
+export function isPrivateHost(hostname) {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  const ipVersion = net.isIP(host);
+  if (ipVersion === 4) {
+    const [a, b] = host.split('.').map(Number);
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  if (ipVersion === 6) return host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host);
+  return false;
+}
+
+/**
+ * @param {any} value
+ * @param {string} where
+ * @param {NodeJS.ProcessEnv} env
+ */
+function checkUrl(value, where, env) {
+  requireString(value, where);
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    fail(`${where} is not a valid URL`);
+  }
+  if (url.username || url.password) fail(`${where} must not contain credentials`);
+  if (url.protocol === 'https:') return url.href;
+  if (url.protocol === 'http:' && env.GATEWAY_ALLOW_INSECURE_DOWNSTREAM === 'true' && isPrivateHost(url.hostname)) {
+    return url.href;
+  }
+  fail(`${where} must use https (http is allowed only for private or loopback hosts when GATEWAY_ALLOW_INSECURE_DOWNSTREAM=true)`);
+}
+
+/**
+ * Checks that an env var name is well formed and that the variable is set.
+ * @param {any} name
+ * @param {string} where
+ * @param {NodeJS.ProcessEnv} env
+ */
+function requireEnvRef(name, where, env) {
+  if (typeof name !== 'string' || !ENV_NAME_RE.test(name)) fail(`${where} must be an environment variable name`);
+  if (!env[name]) fail(`${where} refers to environment variable ${name}, which is not set`);
+  return name;
+}
+
+/**
+ * @param {any} raw
+ * @param {string} where
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {ServerAuth}
+ */
+function normalizeAuth(raw, where, env) {
+  if (raw === undefined) return { mode: 'none' };
+  requireObject(raw, where);
+  if (raw.mode === 'user') fail(`${where}.mode "user" is not supported yet`);
+  switch (raw.mode) {
+    case 'none':
+      checkKeys(raw, ['mode'], where);
+      return { mode: 'none' };
+    case 'header': {
+      checkKeys(raw, ['mode', 'name', 'valueEnv'], where);
+      const name = requireString(raw.name, `${where}.name`);
+      if (!HEADER_NAME_RE.test(name)) fail(`${where}.name is not a valid header name`);
+      return { mode: 'header', name, valueEnv: requireEnvRef(raw.valueEnv, `${where}.valueEnv`, env) };
+    }
+    case 'client_credentials': {
+      checkKeys(raw, ['mode', 'tokenUrl', 'issuer', 'clientId', 'clientSecretEnv', 'resource', 'scope'], where);
+      if ((raw.tokenUrl === undefined) === (raw.issuer === undefined)) {
+        fail(`${where} needs exactly one of tokenUrl or issuer`);
+      }
+      return {
+        mode: 'client_credentials',
+        tokenUrl: raw.tokenUrl === undefined ? null : checkUrl(raw.tokenUrl, `${where}.tokenUrl`, env),
+        issuer: raw.issuer === undefined ? null : checkUrl(raw.issuer, `${where}.issuer`, env),
+        clientId: requireString(raw.clientId, `${where}.clientId`),
+        clientSecretEnv: requireEnvRef(raw.clientSecretEnv, `${where}.clientSecretEnv`, env),
+        resource: optionalString(raw.resource, `${where}.resource`),
+        scope: optionalString(raw.scope, `${where}.scope`),
+      };
+    }
+    default:
+      fail(`${where}.mode must be one of none, header, client_credentials`);
+  }
+}
+
+/**
+ * @param {any} raw
+ * @param {string} where
+ * @returns {ToolFilter}
+ */
+function normalizeTools(raw, where) {
+  if (raw === undefined) return { allow: [], deny: [], groups: {} };
+  requireObject(raw, where);
+  checkKeys(raw, ['allow', 'deny', 'groups'], where);
+  const groups = {};
+  if (raw.groups !== undefined) {
+    requireObject(raw.groups, `${where}.groups`);
+    for (const [tool, list] of Object.entries(raw.groups)) {
+      groups[requireString(tool, `${where}.groups key`)] = stringList(list, `${where}.groups.${tool}`);
+    }
+  }
+  return {
+    allow: stringList(raw.allow, `${where}.allow`),
+    deny: stringList(raw.deny, `${where}.deny`),
+    groups,
+  };
+}
+
+/**
+ * @param {any} raw
+ * @param {string} where
+ * @returns {ServerPolicy}
+ */
+function normalizePolicy(raw, where) {
+  if (raw === undefined) return { readOnly: false, allowDestructive: false };
+  requireObject(raw, where);
+  checkKeys(raw, ['readOnly', 'allowDestructive'], where);
+  return {
+    readOnly: optionalBool(raw.readOnly, false, `${where}.readOnly`),
+    allowDestructive: optionalBool(raw.allowDestructive, false, `${where}.allowDestructive`),
+  };
+}
+
+/**
+ * @param {any} raw
+ * @param {string} where
+ * @returns {ServerLimits}
+ */
+function normalizeLimits(raw, where) {
+  if (raw === undefined) return { timeoutMs: 30000, maxResultBytes: 262144 };
+  requireObject(raw, where);
+  checkKeys(raw, ['timeoutMs', 'maxResultBytes'], where);
+  return {
+    timeoutMs: optionalPositiveInt(raw.timeoutMs, 30000, `${where}.timeoutMs`),
+    maxResultBytes: optionalPositiveInt(raw.maxResultBytes, 262144, `${where}.maxResultBytes`),
+  };
+}
+
+/**
+ * @param {any} raw
+ * @param {number} index
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {ServerConfig}
+ */
+function normalizeServer(raw, index, env) {
+  const where = `servers[${index}]`;
+  requireObject(raw, where);
+  checkKeys(raw, SERVER_KEYS, where);
+  const id = requireString(raw.id, `${where}.id`);
+  if (!ID_RE.test(id)) fail(`${where}.id must match ^[a-z0-9-]+$`);
+  const at = `servers[${id}]`;
+
+  const transport = requireObject(raw.transport, `${at}.transport`);
+  if (transport.type === 'stdio') fail(`${at}.transport "stdio" is not supported yet`);
+  if (transport.type !== 'http') fail(`${at}.transport.type must be "http"`);
+  checkKeys(transport, ['type', 'url'], `${at}.transport`);
+
+  return {
+    id,
+    title: requireString(raw.title, `${at}.title`),
+    description: raw.description === undefined ? '' : requireString(raw.description, `${at}.description`),
+    enabled: optionalBool(raw.enabled, true, `${at}.enabled`),
+    transport: { type: 'http', url: checkUrl(transport.url, `${at}.transport.url`, env) },
+    groups: stringList(raw.groups, `${at}.groups`),
+    auth: normalizeAuth(raw.auth, `${at}.auth`, env),
+    tools: normalizeTools(raw.tools, `${at}.tools`),
+    policy: normalizePolicy(raw.policy, `${at}.policy`),
+    limits: normalizeLimits(raw.limits, `${at}.limits`),
+    capabilityProvider: optionalBool(raw.capabilityProvider, false, `${at}.capabilityProvider`),
+    trustUpdates: optionalBool(raw.trustUpdates, false, `${at}.trustUpdates`),
+    requireApproval: optionalBool(raw.requireApproval, true, `${at}.requireApproval`),
+  };
+}
+
+/** Recursively freeze plain objects and arrays. */
+function deepFreeze(value) {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * Validate a raw config object, fill defaults and return a frozen normalized config.
+ * Throws on the first problem found.
+ * @param {any} raw
+ * @param {{ env?: NodeJS.ProcessEnv }} [options]
+ * @returns {Readonly<GatewayConfig>}
+ */
+export function validateConfig(raw, { env = process.env } = {}) {
+  requireObject(raw, 'config');
+  checkKeys(raw, TOP_KEYS, 'config');
+  if (!Array.isArray(raw.servers)) fail('servers must be an array');
+  const ids = new Set();
+  const servers = raw.servers.map((server, i) => {
+    const normalized = normalizeServer(server, i, env);
+    if (ids.has(normalized.id)) fail(`duplicate server id "${normalized.id}"`);
+    ids.add(normalized.id);
+    return normalized;
+  });
+  return deepFreeze({ servers });
+}
+
+/**
+ * Load the config file named by GATEWAY_CONFIG and validate it.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {Promise<Readonly<GatewayConfig>>}
+ */
+export async function loadConfig(env = process.env) {
+  if (!env.GATEWAY_CONFIG) fail('GATEWAY_CONFIG must name a config file');
+  const file = path.resolve(env.GATEWAY_CONFIG);
+  const mod = await import(pathToFileURL(file).href);
+  return validateConfig(mod.default, { env });
+}

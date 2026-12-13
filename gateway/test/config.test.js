@@ -1,0 +1,160 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { validateConfig, loadConfig, isPrivateHost } from '../src/config.js';
+import { rawConfig, baseServer } from './helpers.js';
+
+const env = {};
+const insecure = { GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true' };
+
+function rejects(raw, pattern, e = env) {
+  assert.throws(() => validateConfig(raw, { env: e }), (err) =>
+    err instanceof Error && err.message.startsWith('Invalid gateway config: ') && pattern.test(err.message));
+}
+
+test('valid config gets defaults and is frozen', () => {
+  const cfg = validateConfig(rawConfig(), { env });
+  const [s] = cfg.servers;
+  assert.equal(s.id, 'docs');
+  assert.equal(s.title, 'Docs');
+  assert.equal(s.description, '');
+  assert.equal(s.enabled, true);
+  assert.deepEqual(s.transport, { type: 'http', url: 'https://mcp.example.com/mcp' });
+  assert.deepEqual(s.groups, []);
+  assert.deepEqual(s.auth, { mode: 'none' });
+  assert.deepEqual(s.tools, { allow: [], deny: [], groups: {} });
+  assert.deepEqual(s.policy, { readOnly: false, allowDestructive: false });
+  assert.deepEqual(s.limits, { timeoutMs: 30000, maxResultBytes: 262144 });
+  assert.equal(s.capabilityProvider, false);
+  assert.equal(s.trustUpdates, false);
+  assert.equal(s.requireApproval, true);
+  assert.ok(Object.isFrozen(cfg));
+  assert.ok(Object.isFrozen(s.groups));
+  assert.ok(Object.isFrozen(s.transport));
+});
+
+test('empty server list is valid', () => {
+  assert.deepEqual(validateConfig({ servers: [] }, { env }).servers, []);
+});
+
+test('explicit values override defaults', () => {
+  const cfg = validateConfig(rawConfig({
+    description: 'd', enabled: false, groups: ['staff'], policy: { readOnly: true, allowDestructive: true },
+    limits: { timeoutMs: 5000, maxResultBytes: 1024 }, capabilityProvider: true, trustUpdates: true, requireApproval: false,
+    tools: { allow: ['a*'], deny: ['b'], groups: { a1: ['ops'] } },
+  }), { env });
+  const [s] = cfg.servers;
+  assert.equal(s.enabled, false);
+  assert.deepEqual(s.groups, ['staff']);
+  assert.deepEqual(s.policy, { readOnly: true, allowDestructive: true });
+  assert.deepEqual(s.limits, { timeoutMs: 5000, maxResultBytes: 1024 });
+  assert.equal(s.capabilityProvider, true);
+  assert.equal(s.trustUpdates, true);
+  assert.equal(s.requireApproval, false);
+  assert.deepEqual(s.tools, { allow: ['a*'], deny: ['b'], groups: { a1: ['ops'] } });
+});
+
+test('rejects non-object config, unknown top-level keys and non-array servers', () => {
+  rejects(null, /config must be an object/);
+  rejects({ servers: [], extra: 1 }, /unknown key "extra"/);
+  rejects({ servers: {} }, /servers must be an array/);
+});
+
+test('rejects unknown server keys', () => {
+  rejects(rawConfig({ secret: 'x' }), /unknown key "secret"/);
+});
+
+test('rejects bad ids and duplicate ids', () => {
+  rejects(rawConfig({ id: 'Docs' }), /must match/);
+  rejects(rawConfig({ id: 'with_underscore' }), /must match/);
+  rejects({ servers: [baseServer, { ...baseServer, title: 'Other' }] }, /duplicate server id "docs"/);
+});
+
+test('requires title and a transport', () => {
+  rejects(rawConfig({ title: '' }), /title must be a non-empty string/);
+  rejects({ servers: [{ id: 'docs', title: 'Docs' }] }, /transport must be an object/);
+});
+
+test('only http transport is accepted; stdio is deferred', () => {
+  rejects(rawConfig({ transport: { type: 'stdio', command: 'x' } }), /"stdio" is not supported yet/);
+  rejects(rawConfig({ transport: { type: 'sse', url: 'https://a.example.com' } }), /must be "http"/);
+  rejects(rawConfig({ transport: { type: 'http', url: 'https://a.example.com', headers: {} } }), /unknown key "headers"/);
+});
+
+test('URLs must be https; http only for private hosts with the insecure flag', () => {
+  rejects(rawConfig({ transport: { type: 'http', url: 'http://127.0.0.1:9/mcp' } }), /must use https/);
+  assert.equal(validateConfig(rawConfig({ transport: { type: 'http', url: 'http://localhost:9/mcp' } }), { env: insecure }).servers[0].transport.url, 'http://localhost:9/mcp');
+  rejects(rawConfig({ transport: { type: 'http', url: 'https://user:pw@a.example.com/mcp' } }), /must not contain credentials/);
+  rejects(rawConfig({ transport: { type: 'http', url: 'not a url' } }), /not a valid URL/);
+  const ok = validateConfig(rawConfig({ transport: { type: 'http', url: 'http://127.0.0.1:9/mcp' } }), { env: insecure });
+  assert.equal(ok.servers[0].transport.url, 'http://127.0.0.1:9/mcp');
+  rejects(rawConfig({ transport: { type: 'http', url: 'http://mcp.example.com/mcp' } }), /must use https/, insecure);
+});
+
+test('isPrivateHost recognises loopback, private and link-local addresses', () => {
+  for (const h of ['localhost', 'api.localhost', '127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.1.1', '::1', 'fd00::1', 'fe80::1']) {
+    assert.equal(isPrivateHost(h), true, h);
+  }
+  for (const h of ['8.8.8.8', '172.32.0.1', 'example.com', '2001:db8::1']) {
+    assert.equal(isPrivateHost(h), false, h);
+  }
+});
+
+test('auth header mode requires a valid header name and a set env var', () => {
+  const auth = { mode: 'header', name: 'X-Api-Key', valueEnv: 'DOCS_KEY' };
+  const cfg = validateConfig(rawConfig({ auth }), { env: { DOCS_KEY: 'v' } });
+  assert.deepEqual(cfg.servers[0].auth, auth);
+  rejects(rawConfig({ auth }), /DOCS_KEY, which is not set/);
+  rejects(rawConfig({ auth: { mode: 'header', name: 'X Bad', valueEnv: 'DOCS_KEY' } }), /valid header name/, { DOCS_KEY: 'v' });
+  rejects(rawConfig({ auth: { mode: 'header', name: 'X-Api-Key', valueEnv: 'lower-case' } }), /environment variable name/);
+  rejects(rawConfig({ auth: { mode: 'header', name: 'X-Api-Key', valueEnv: 'DOCS_KEY', extra: 1 } }), /unknown key "extra"/, { DOCS_KEY: 'v' });
+});
+
+test('auth client_credentials needs exactly one of tokenUrl or issuer and a set secret env', () => {
+  const base = { mode: 'client_credentials', clientId: 'gw', clientSecretEnv: 'DOCS_SECRET' };
+  const full = { ...base, tokenUrl: 'https://auth.example.com/token', resource: 'https://mcp.example.com', scope: 'mcp' };
+  const cfg = validateConfig(rawConfig({ auth: full }), { env: { DOCS_SECRET: 's' } });
+  assert.deepEqual(cfg.servers[0].auth, { ...full, issuer: null });
+  const byIssuer = validateConfig(rawConfig({ auth: { ...base, issuer: 'https://auth.example.com' } }), { env: { DOCS_SECRET: 's' } });
+  const issuerAuth = /** @type {any} */ (byIssuer.servers[0].auth);
+  assert.equal(issuerAuth.resource, null);
+  assert.equal(issuerAuth.tokenUrl, null);
+  rejects(rawConfig({ auth: full }), /DOCS_SECRET, which is not set/);
+  rejects(rawConfig({ auth: { ...full, issuer: 'https://auth.example.com' } }), /exactly one of tokenUrl or issuer/, { DOCS_SECRET: 's' });
+  rejects(rawConfig({ auth: base }), /exactly one of tokenUrl or issuer/, { DOCS_SECRET: 's' });
+  rejects(rawConfig({ auth: { ...full, tokenUrl: 'http://auth.example.com/token' } }), /must use https/, { DOCS_SECRET: 's' });
+});
+
+test('auth user mode and unknown modes are rejected', () => {
+  rejects(rawConfig({ auth: { mode: 'user', provider: 'tunnus' } }), /"user" is not supported yet/);
+  rejects(rawConfig({ auth: { mode: 'basic' } }), /mode must be one of none, header, client_credentials/);
+});
+
+test('tools filter, per-tool groups and policy are normalised', () => {
+  rejects(rawConfig({ tools: { allow: 'x' } }), /allow must be an array/);
+  rejects(rawConfig({ tools: { foo: [] } }), /unknown key "foo"/);
+  rejects(rawConfig({ tools: { groups: { t: 'ops' } } }), /groups.t must be an array/);
+  rejects(rawConfig({ policy: { readOnly: 'yes' } }), /readOnly must be true or false/);
+  rejects(rawConfig({ policy: { allowDestructiveX: true } }), /unknown key/);
+});
+
+test('limits must be positive integers', () => {
+  rejects(rawConfig({ limits: { timeoutMs: 0 } }), /timeoutMs must be a positive integer/);
+  rejects(rawConfig({ limits: { maxResultBytes: 1.5 } }), /maxResultBytes must be a positive integer/);
+  rejects(rawConfig({ limits: { maxResultBytes: '1' } }), /maxResultBytes must be a positive integer/);
+});
+
+test('loadConfig reads GATEWAY_CONFIG and validates it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-config-'));
+  const file = path.join(dir, 'gateway.config.js');
+  fs.writeFileSync(file, `export default { servers: [{ id: 'a', title: 'A', transport: { type: 'http', url: 'https://a.example.com' } }] };\n`);
+  try {
+    const cfg = await loadConfig({ GATEWAY_CONFIG: file });
+    assert.equal(cfg.servers[0].id, 'a');
+    await assert.rejects(loadConfig({}), /GATEWAY_CONFIG must name a config file/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
