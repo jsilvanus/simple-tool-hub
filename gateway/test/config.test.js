@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { validateConfig, loadConfig, isPrivateHost } from '../src/config.js';
+import { validateConfig, loadConfig, isPrivateHost, effectiveExposeTools } from '../src/config.js';
 import { rawConfig, baseServer } from './helpers.js';
 
 const env = {};
@@ -157,4 +157,41 @@ test('loadConfig reads GATEWAY_CONFIG and validates it', async () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('exposeTools defaults to generic at gateway level and inherits per server', () => {
+  const cfg = validateConfig(rawConfig(), { env });
+  assert.equal(cfg.exposeTools, 'generic');
+  assert.equal(cfg.servers[0].exposeTools, null);
+  assert.equal(effectiveExposeTools(cfg, cfg.servers[0]), 'generic');
+});
+
+test('exposeTools at gateway level and per server override, and the server value wins', () => {
+  const cfg = validateConfig({
+    exposeTools: 'direct',
+    servers: [
+      { ...baseServer, id: 'inherits' },
+      { ...baseServer, id: 'generic-only', exposeTools: 'generic' },
+      { ...baseServer, id: 'direct-only', exposeTools: 'direct' },
+    ],
+  }, { env });
+  const [inherits, generic, direct] = cfg.servers;
+  assert.equal(effectiveExposeTools(cfg, inherits), 'direct');
+  assert.equal(effectiveExposeTools(cfg, generic), 'generic');
+  assert.equal(effectiveExposeTools(cfg, direct), 'direct');
+  const flipped = validateConfig({ exposeTools: 'generic', servers: [{ ...baseServer, exposeTools: 'direct' }] }, { env });
+  assert.equal(effectiveExposeTools(flipped, flipped.servers[0]), 'direct');
+});
+
+test('exposeTools rejects any value other than generic or direct, at both levels', () => {
+  rejects({ exposeTools: 'all', servers: [] }, /^Invalid gateway config: exposeTools must be one of generic, direct$/);
+  rejects({ exposeTools: true, servers: [] }, /exposeTools must be one of generic, direct/);
+  rejects({ exposeTools: null, servers: [] }, /exposeTools must be one of generic, direct/);
+  rejects(rawConfig({ exposeTools: 'Direct' }), /servers\[docs\].exposeTools must be one of generic, direct/);
+  rejects(rawConfig({ exposeTools: [] }), /exposeTools must be one of generic, direct/);
+});
+
+test('exposeTools is frozen with the rest of the config', () => {
+  const cfg = validateConfig({ exposeTools: 'direct', servers: [] }, { env });
+  assert.throws(() => { /** @type {any} */ (cfg).exposeTools = 'generic'; }, TypeError);
 });

@@ -29,8 +29,19 @@ export const STATELESS_TOOLS = [
   { name: 'fail', description: 'Return a tool error result.' },
 ];
 
-function buildServer() {
+/**
+ * Builds the fixture server. `extraTools` are registered after the fixed ones; each echoes its
+ * arguments as text.
+ * @param {{ name: string, description?: string }[]} [extraTools]
+ */
+function buildServer(extraTools = []) {
   const server = new McpServer({ name: 'stateless-fixture', version: '1.0.0' });
+  for (const extra of extraTools) {
+    server.registerTool(extra.name, {
+      description: extra.description ?? `${extra.name} (added at runtime)`,
+      inputSchema: z.object({ text: z.string().optional() }),
+    }, async (args) => ({ content: [{ type: 'text', text: JSON.stringify(args) }] }));
+  }
   server.registerTool('get_time', {
     description: STATELESS_TOOLS[0].description,
     annotations: STATELESS_TOOLS[0].annotations,
@@ -83,10 +94,12 @@ function buildServer() {
 }
 
 /**
- * @param {{ port?: number, token?: string | null }} [options]
+ * @param {{ port?: number, token?: string | null, extraTools?: { name: string, description?: string }[] }} [options]
+ *   `extraTools` is read on every request, so the returned `extraTools` array can be changed later;
+ *   `notifyToolsChanged()` then publishes notifications/tools/list_changed on open subscriptions.
  */
-export function startStatelessServer({ port = 0, token = null } = {}) {
-  const handler = createMcpHandler(() => buildServer(), {
+export function startStatelessServer({ port = 0, token = null, extraTools = [] } = {}) {
+  const handler = createMcpHandler(() => buildServer(extraTools), {
     legacy: 'stateless',
     onerror: () => {},
     logger: { debug: () => {}, warn: () => {} },
@@ -114,6 +127,8 @@ export function startStatelessServer({ port = 0, token = null } = {}) {
         url: `http://127.0.0.1:${actualPort}/mcp`,
         port: actualPort,
         requests,
+        extraTools,
+        notifyToolsChanged: () => handler.notify.toolsChanged(),
         stop: () => closeServer(server),
       });
     });

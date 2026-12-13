@@ -4,6 +4,94 @@ import { z } from 'zod';
 import { getUser } from '../auth/index.js';
 import { notFound } from '../invoke.js';
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT } from './search.js';
+import { directTools, hasDirectServers, TOOLS_LIST_TTL_MS } from './direct.js';
+
+export { TOOLS_LIST_TTL_MS };
+
+/** The cacheHints of every gateway MCP server: lists are per user, so they are private. */
+export const TOOLS_LIST_CACHE_HINT = Object.freeze({
+  'tools/list': Object.freeze({ ttlMs: TOOLS_LIST_TTL_MS, cacheScope: 'private' }),
+});
+
+/**
+ * Runs one invoke through the invoke engine, with the caller's progress and cancellation. Shared
+ * by invoke_capability and the direct tools, so both take the same path.
+ * @param {ReturnType<typeof import('../invoke.js').createInvoker>} invoker
+ * @param {{ user: import('../auth/index.js').GatewayUser | null, capabilityId: string, args: Record<string, unknown> | undefined, ctx: any }} call
+ */
+export function invokeFromContext(invoker, { user, capabilityId, args, ctx }) {
+  const meta = /** @type {any} */ (ctx.mcpReq)._meta;
+  const progressToken = meta?.progressToken;
+  // Downstream progress is forwarded to the caller under the caller's own progress token.
+  const onprogress = progressToken === undefined
+    ? undefined
+    : (/** @type {{ progress: number, total?: number, message?: string }} */ progress) => {
+      ctx.mcpReq.notify({
+        method: 'notifications/progress',
+        params: { progressToken, progress: progress.progress, total: progress.total, message: progress.message },
+      }).catch(() => {});
+    };
+  return invoker.invoke({
+    user,
+    capabilityId,
+    arguments: args,
+    signal: ctx.mcpReq.signal,
+    onprogress,
+  });
+}
+
+/**
+ * A JSON Schema as the Standard Schema that registerTool takes. The SDK advertises the schema as
+ * it is. Validation is left to the invoke engine (Ajv), which runs on every call, so the
+ * pass-through `validate` here only exists to satisfy the interface.
+ * @param {object} jsonSchema
+ */
+export function passThroughSchema(jsonSchema) {
+  return /** @type {any} */ ({
+    '~standard': {
+      version: 1,
+      vendor: 'toolhub-gateway',
+      validate: (value) => ({ value }),
+      jsonSchema: {
+        input: () => jsonSchema,
+        output: () => jsonSchema,
+      },
+    },
+  });
+}
+
+/**
+ * Registers the direct tools of one user on a per-request server: one MCP tool per visible
+ * capability of a direct-mode server. A call goes through the invoke engine like invoke_capability.
+ * A hidden direct tool is not registered, so calling it gives the same error as an unknown name.
+ * @param {import('@modelcontextprotocol/server').McpServer} server
+ * @param {{
+ *   catalogue: import('./index.js').Catalogue,
+ *   invoker: ReturnType<typeof import('../invoke.js').createInvoker>,
+ *   config: Readonly<import('../config.js').GatewayConfig>,
+ *   user: import('../auth/index.js').GatewayUser | null,
+ *   onSkip?: (skip: { capability: string, name: string, reason: string }) => void,
+ * }} deps
+ */
+export function registerDirectTools(server, { catalogue, invoker, config, user, onSkip }) {
+  if (!hasDirectServers(config)) return 0;
+  const entries = directTools(catalogue.visibleCapabilities(user), { config, onSkip });
+  for (const { name, capability } of entries) {
+    server.registerTool(name, {
+      title: capability.title,
+      description: capability.description,
+      inputSchema: passThroughSchema(capability.inputSchema),
+      ...(capability.outputSchema !== undefined ? { outputSchema: passThroughSchema(capability.outputSchema) } : {}),
+      annotations: capability.annotations,
+    }, async (args, ctx) => invokeFromContext(invoker, {
+      user: getUser(ctx),
+      capabilityId: capability.id,
+      args,
+      ctx,
+    }));
+  }
+  return entries.length;
+}
 
 /**
  * @param {import('@modelcontextprotocol/server').McpServer} server
@@ -55,25 +143,11 @@ export function registerCapabilityTools(server, { catalogue, invoker }) {
           .describe('Arguments for the capability, matching its input schema. Omit for a capability with no required input.'),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-    }, async ({ id, arguments: args }, ctx) => {
-      const meta = /** @type {any} */ (ctx.mcpReq)._meta;
-      const progressToken = meta?.progressToken;
-      // Downstream progress is forwarded to the caller under the caller's own progress token.
-      const onprogress = progressToken === undefined
-        ? undefined
-        : (/** @type {{ progress: number, total?: number, message?: string }} */ progress) => {
-          ctx.mcpReq.notify({
-            method: 'notifications/progress',
-            params: { progressToken, progress: progress.progress, total: progress.total, message: progress.message },
-          }).catch(() => {});
-        };
-      return invoker.invoke({
-        user: getUser(ctx),
-        capabilityId: id,
-        arguments: args,
-        signal: ctx.mcpReq.signal,
-        onprogress,
-      });
-    });
+    }, async ({ id, arguments: args }, ctx) => invokeFromContext(invoker, {
+      user: getUser(ctx),
+      capabilityId: id,
+      args,
+      ctx,
+    }));
   }
 }

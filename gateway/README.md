@@ -49,7 +49,7 @@ The gateway is an OAuth protected resource and Tunnus is its authorization serve
 
 ## Configuration reference
 
-`GATEWAY_CONFIG` names an ESM file whose default export is `{ servers: [...] }`. Validation fails fast on unknown keys, duplicate or malformed ids, non-https URLs, and environment variables that are referenced but not set. Secrets are never written in the file; they are referenced by env var name.
+`GATEWAY_CONFIG` names an ESM file whose default export is `{ servers: [...], exposeTools? }`. The top-level `exposeTools` is `"generic"` (default) or `"direct"`; see [Direct mode](#direct-mode). Validation fails fast on unknown keys, duplicate or malformed ids, non-https URLs, and environment variables that are referenced but not set. Secrets are never written in the file; they are referenced by env var name.
 
 Each entry in `servers`:
 
@@ -68,6 +68,7 @@ Each entry in `servers`:
 | `capabilityProvider` | `false` | Server implements the capability-provider contract (later phase). |
 | `trustUpdates` | `false` | Accept changed downstream tool metadata without approval (re-pins it). |
 | `requireApproval` | `true` | Tools that appear after the server's first discovery wait for administrator approval. |
+| `exposeTools` | inherits the top-level value | `"generic"` or `"direct"`, overriding the gateway default for this server only. |
 
 ## Downstream servers
 
@@ -75,6 +76,7 @@ Each entry in `servers`:
 
 - **Discovery** lists tools across every `tools/list` page. Each request is bounded by `limits.timeoutMs`. Tools are sorted by name, and `onToolsChanged(serverId, tools)` fires only when the list actually changes.
 - **Refresh** runs every `GATEWAY_REFRESH_INTERVAL_MS` (default 600000, minimum 1000). Failures back off exponentially from 30 s, capped at 10 min.
+- **Change notices:** every server's `tools/list_changed` triggers a re-discovery, debounced by 2 s (`listChangedDebounceMs` in the manager, 2000 by default). The SDK client delivers the notice over `subscriptions/listen` for 2026-era servers and over the standalone stream for 2025-era ones, and only when the server advertises `tools.listChanged`. For a capability provider the re-discovery also refreshes its `cp_list` items.
 - **Health** is `ok`, then `degraded` after one failure, then `down` after three consecutive failures. A `down` server keeps its last known tools, but `available` is false and `callTool` refuses it with `DownstreamUnavailableError`. A `degraded` server whose session was dropped gets one lazy reconnect when `callTool` is called, shared with any concurrent caller; if that fails the call is refused the same way. Failures never throw out of the refresh loop.
 - **Auth** (`src/downstream/auth.js`): `none`; `header` (the value is read from `valueEnv` at request time); `client_credentials` (token from `tokenUrl`, or OIDC discovery of `issuer`, sent with `client_secret_basic` plus `resource` and `scope`). Tokens are cached until 60 s before expiry, concurrent callers share one fetch, and a 401 drops the cached token. Secrets and tokens are never logged.
 - **Logging** records serverId, health and error names only. Tool arguments and results are never logged.
@@ -93,13 +95,30 @@ Methods: `start()` (resolves after the first attempt for each enabled server), `
 
 **Tools on `/mcp`:**
 
+The three generic tools below are always listed. With `exposeTools: "direct"` the caller's direct tools follow them (see [Direct mode](#direct-mode)).
+
 - `search_capabilities({ query, server?, limit? })` returns `{ items: [{ id, title, summary, server, readiness }] }`. Scoring is keyword matching: an id match scores 3, a title match 2 and a description match 1 for each term. Results are ordered by score, then id. `limit` defaults to 20 and is capped at 50.
 - `describe_capability({ id })` returns the full record. A hidden tool and an unknown id get the same "Capability not found." error.
 - `invoke_capability({ id, arguments? })` calls a capability; see [Invoke](#invoke).
 
+## Direct mode
+
+`exposeTools` controls how a server's capabilities reach the AI client. The gateway-level value (top-level `exposeTools`, default `"generic"`) applies to every server, and a server's own `exposeTools` overrides it.
+
+- **`generic`** (default): only `search_capabilities`, `describe_capability` and `invoke_capability` are listed.
+- **`direct`**: each capability visible to the caller of a direct server is also listed as its own MCP tool, with its sanitised description, input schema, output schema and annotations. The three generic tools stay available.
+
+Tool names are `<serverId>__<toolName>`. A provider item is `<serverId>__<itemId>` with each `.` replaced by `_`, so `loans.check` on server `library` is `library__loans_check`. A name that does not match `^[a-zA-Z0-9_-]{1,64}$`, or that collides with another listed tool, is skipped with a warning (once per capability). The first capability by id keeps a contested name. Names are computed from the caller's visible set, so the same name means the same capability for a given caller.
+
+The list is computed per request from the caller's user: the gateway builds a server for each request, so a group change shows up on the next `tools/list`. Lists are sorted with the generic tools first, then the direct tools by name. The list result carries `ttlMs: 30000` and `cacheScope: "private"` (2026-07-28 cache hints), so shared caches must not hold it.
+
+A direct call is an ordinary `invoke_capability` call underneath: the same permission re-check, Ajv validation, limits, audit line and provider routing. A tool hidden from the caller is not registered for them, so calling it gives the same answer as calling a name that does not exist.
+
+**Change notices.** When the catalogue changes (a discovery that moved a tool, an approval), every open `subscriptions/listen` stream (2026-07-28 clients) receives `notifications/tools/list_changed`. The notice has no data, so the client lists again and gets the caller's current set. The gateway holds no session state for this: the notice goes to the streams open on the instance serving the request, so with several gateway instances a client only hears about changes seen by its own instance. Clients on the 2025-11-25 revision get no notice: the stateless legacy path has no standalone stream, so they see changes on their next `tools/list`.
+
 ## Invoke
 
-`src/invoke.js` implements `invoke_capability`. Each call:
+`src/invoke.js` implements `invoke_capability`, and direct tools use the same path. Each call:
 
 1. Takes a slot from the caller's per-user limits (below). A refused call is never sent downstream.
 2. Re-checks visibility with `catalogue.canUse(user, id)`, and that the capability is `ready`. Hidden, unknown and unavailable ids all get the same `Capability not found.` tool error, with no `structuredContent`.
