@@ -96,3 +96,11 @@ test('request logs never contain request bodies or auth headers', async () => {
   assert.doesNotMatch(captured, /BODY-MARKER-XYZ/);
   assert.doesNotMatch(captured, /LEAKED-AUTH-VALUE/);
 });
+
+test('a manager must come with the catalogue it feeds', async () => {
+  const { createCatalogue: make } = await import('../src/catalogue/index.js');
+  const { createDownstreamManager } = await import('../src/downstream/manager.js');
+  const manager = createDownstreamManager({ config, env: {} });
+  assert.throws(() => createApp({ config, env: {}, manager }), /pass the catalogue/);
+  assert.doesNotThrow(() => createApp({ config, env: {}, manager, catalogue: make({ config }) }));
+});

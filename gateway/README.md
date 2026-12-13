@@ -1,8 +1,8 @@
 # toolhub-gateway
 
-An MCP gateway for the Tool Hub: one MCP endpoint for AI clients in front of many managed MCP servers. This package is built in phases of the plan in [docs/mcp-gateway-plan.md](../docs/mcp-gateway-plan.md). Phase 2 adds gateway authentication (`AUTH_MODE=oauth`).
+An MCP gateway for the Tool Hub: one MCP endpoint for AI clients in front of many managed MCP servers. This package is built in phases of the plan in [docs/mcp-gateway-plan.md](../docs/mcp-gateway-plan.md). Phase 2 adds gateway authentication (`AUTH_MODE=oauth`), phase 3 the downstream client manager, and phase 4 the capability catalogue with pinning, search and describe.
 
-**Status:** the `/mcp` endpoint serves an empty tool list. `AUTH_MODE=none` (default) needs no login; `AUTH_MODE=oauth` requires a Tunnus access token. The downstream client manager (`src/downstream/`) is in place but not yet wired into `/mcp`.
+**Status:** `/mcp` serves two discovery tools, `search_capabilities` and `describe_capability`, over the capabilities of the configured downstream servers. Nothing can be invoked yet (phase 5). `AUTH_MODE=none` (default) needs no login; `AUTH_MODE=oauth` requires a Tunnus access token.
 
 ## Run
 
@@ -28,8 +28,10 @@ Copy [gateway.config.example.js](gateway.config.example.js) to `gateway.config.j
 | `METRICS_TOKEN` | Bearer token for `GET /metrics`. Unset means `/metrics` returns 404. |
 | `LOG_LEVEL` | Pino level, default `info`. Request bodies and auth headers are never logged. |
 | `GATEWAY_ALLOW_INSECURE_DOWNSTREAM` | Set to `true` to allow `http://` downstream URLs, and an `http://` `OIDC_ISSUER` or `GATEWAY_RESOURCE_URL`, only for loopback and private hosts. |
+| `GATEWAY_ADMIN_TOKEN` | Bearer token for the admin API used by `gateway-admin` (see [Admin CLI](#admin-cli)). Unset means the admin routes do not exist and answer 404. |
+| `GATEWAY_REFRESH_INTERVAL_MS` | Downstream discovery interval in milliseconds, default `600000`, minimum `1000`. |
 
-Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document.
+Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document.
 
 ## Authentication (`AUTH_MODE=oauth`)
 
@@ -58,12 +60,12 @@ Each entry in `servers`:
 | `transport` | required | `{ type: "http", url }`. `stdio` is not supported yet. |
 | `groups` | `[]` | Groups allowed to use the server. Empty means every user. |
 | `auth` | `{ mode: "none" }` | `none`; `{ mode: "header", name, valueEnv }`; or `{ mode: "client_credentials", tokenUrl \| issuer, clientId, clientSecretEnv, resource?, scope? }`. `user` is not supported yet. |
-| `tools` | `{}` | `allow` and `deny` (glob lists on tool names) and `groups` (map of tool name to groups). |
+| `tools` | `{}` | `allow` and `deny` (glob lists on tool names; `*` and `?` only) and `groups` (map of exact tool name to the groups that may use it). |
 | `policy` | `{ readOnly: false, allowDestructive: false }` | Hides tools by annotation. |
 | `limits` | `{ timeoutMs: 30000, maxResultBytes: 262144 }` | Positive integers. |
 | `capabilityProvider` | `false` | Server implements the capability-provider contract (later phase). |
-| `trustUpdates` | `false` | Accept changed downstream tool metadata without approval. |
-| `requireApproval` | `true` | Newly seen tools need administrator approval (later phase). |
+| `trustUpdates` | `false` | Accept changed downstream tool metadata without approval (re-pins it). |
+| `requireApproval` | `true` | Tools that appear after the server's first discovery wait for administrator approval. |
 
 ## Downstream servers
 
@@ -76,5 +78,38 @@ Each entry in `servers`:
 - **Logging** records serverId, health and error names only. Tool arguments and results are never logged.
 
 Methods: `start()` (resolves after the first attempt for each enabled server), `stop()`, `discover(id)`, `getStatus(id)`, `listStatus()`, `getTools(id)` (null for an unknown id), `callTool(id, name, args, { signal })`.
+
+## Capability catalogue
+
+`src/catalogue/` turns each downstream tool into a capability record. `server.js` wires `onToolsChanged` into `catalogue.ingest(serverId, tools)`.
+
+- **Id:** `<serverId>.<toolName>`, which must match `[a-z0-9_.-]{1,128}`. Other tools are dropped with a warning.
+- **Sanitising:** control, format (bidi overrides, zero-width) and private-use characters are removed from text. The description is capped at 1000 characters, the title at 200. A tool whose input or output schema is over 32 KiB, or that uses the `x-mcp-header` extension, is dropped.
+- **Pins (in memory):** `schemaHash` is a SHA-256 over the canonical JSON (sorted keys) of name, title, description, input schema, output schema and annotations. The first sighting pins the hash. A later hash change makes the tool `changed`, and it stays hidden until approved. With `trustUpdates: true` it is re-pinned instead. A tool that appears after the first discovery is `pending` when `requireApproval` is on, and is hidden until approved. Pins are lost on restart until the database arrives in phase 7.
+- **Visibility** for a user: the server must be `enabled` and in its `groups` (empty means every user). The tool must pass `tools.deny`, then `tools.allow` if that list is not empty, then its own `tools.groups` entry. With `policy.readOnly`, the tool needs `annotations.readOnlyHint: true`. With `policy.allowDestructive: false`, a tool with `destructiveHint: true` is hidden unless its exact name is in `tools.allow`. Deny always wins. Unauthenticated requests (`AUTH_MODE=none`) count as a user with no groups.
+- **Readiness:** `ready`, or `unavailable` while the downstream server is down. Its capabilities stay visible with that readiness.
+
+**Tools on `/mcp`:**
+
+- `search_capabilities({ query, server?, limit? })` returns `{ items: [{ id, title, summary, server, readiness }] }`. Scoring is keyword matching: an id match scores 3, a title match 2 and a description match 1 for each term. Results are ordered by score, then id. `limit` defaults to 20 and is capped at 50.
+- `describe_capability({ id })` returns the full record. A hidden tool and an unknown id get the same "Capability not found." error.
+
+## Admin CLI
+
+`gateway-admin` (`src/cli.js`, installed as the `bin` of this package) talks to a running gateway over `<BASE_PATH>/admin`. It reads two environment variables:
+
+- `GATEWAY_URL`: the gateway base URL including `BASE_PATH`, for example `https://tools.example/gateway`.
+- `GATEWAY_ADMIN_TOKEN`: the gateway's `GATEWAY_ADMIN_TOKEN`. The gateway compares it in constant time.
+
+| Command | Meaning |
+|---|---|
+| `gateway-admin servers` | Each server's id, health, tool count and pending approvals. |
+| `gateway-admin refresh <server-id>` | Discover that server's tools now, ignoring back-off. |
+| `gateway-admin pending-approvals` | Capabilities that are `pending` or `changed`, with their status. |
+| `gateway-admin approve <capability-id>` | Re-pin a capability to its current hash, which makes it visible. |
+
+Exit codes: 0 success, 1 gateway or request failure (including a 401 or an unknown id), 2 usage or missing configuration.
+
+The admin API is `GET <BASE_PATH>/admin/servers`, `POST <BASE_PATH>/admin/servers/:id/refresh`, `GET <BASE_PATH>/admin/pending-approvals` and `POST <BASE_PATH>/admin/capabilities/:id/approve`. Each needs `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`. Without a token the gateway answers 404, and a wrong token gets 401. Put the admin routes behind network access control, because this token can approve tools.
 
 Test fixtures live in `test/fixtures/`. `legacy-server.js` is a hand-written 2025-era server (`initialize`, sessions, cursors, optional bearer check). `stateless-server.js` is a 2026-era server built on `@modelcontextprotocol/server`. Both can be stopped and restarted on the same port.
