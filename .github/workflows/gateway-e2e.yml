@@ -1,0 +1,57 @@
+name: gateway-e2e
+# Live test of the MCP gateway against a real Tunnus container: a seeded client signs in, the token
+# carries resource = the gateway's /mcp URL, and search/invoke go through the gateway.
+# Runs on pull requests (so it can be checked before merge) and on main.
+on:
+  push:
+    branches: [main]
+    paths: ['gateway/**', '.github/workflows/gateway-e2e.yml']
+  pull_request:
+    paths: ['gateway/**', '.github/workflows/gateway-e2e.yml']
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    env:
+      # The OIDC provider image. Override per repository with the TUNNUS_IMAGE variable.
+      TUNNUS_IMAGE: ${{ vars.TUNNUS_IMAGE || 'ghcr.io/jsilvanus/tunnus:latest' }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tunnus
+          POSTGRES_PASSWORD: tunnus_password
+          POSTGRES_DB: tunnus
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U tunnus" --health-interval 5s --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: gateway/package-lock.json }
+      - name: Install gateway dependencies
+        working-directory: gateway
+        run: npm ci
+      - name: Pull Tunnus image
+        run: docker pull "$TUNNUS_IMAGE"
+      - name: Start Tunnus
+        run: |
+          docker run -d --name tunnus --network host \
+            -e ISSUER=http://127.0.0.1:4000/id -e PORT=4000 \
+            -e DATABASE_URL=postgres://tunnus:tunnus_password@127.0.0.1:5432/tunnus \
+            -e CLIENTS_FILE=/clients.json -e KEY_ENCRYPTION_SECRET=e2e-key-secret -e COOKIE_SECRETS=e2e-cookie-secret \
+            -e SIGNUP_EMAIL_ALLOW='*@example.org' -e DEFAULT_GROUPS=all -e MAIL_PROVIDER=console \
+            -v "$PWD/gateway/test/e2e/clients.json:/clients.json:ro" "$TUNNUS_IMAGE"
+          curl -sf --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:4000/id/.well-known/openid-configuration >/dev/null
+      - name: Gateway sign-in and MCP calls through Tunnus
+        working-directory: gateway
+        run: node test/e2e/run.js
+        env:
+          TUNNUS_ORIGIN: http://127.0.0.1:4000
+          TUNNUS_LOGS_CMD: docker logs tunnus 2>&1
+          GATEWAY_E2E_LOG: gateway-e2e.log
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker logs tunnus || true
+          cat gateway/gateway-e2e.log || true
