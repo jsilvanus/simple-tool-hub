@@ -37,10 +37,28 @@ async function go(url, init = {}) {
 }
 const form = (data) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(data) });
 
-function latestCode() {
-  const lines = execSync(logsCmd, { encoding: 'utf8' }).split('\n').filter((l) => l.includes('sign-in code'));
-  assert.ok(lines.length, 'no sign-in code in Tunnus logs');
-  return JSON.parse(lines.at(-1)).code;
+function codeLines() {
+  return execSync(logsCmd, { encoding: 'utf8' }).split('\n').filter((l) => l.includes('sign-in code'));
+}
+
+// The console mail transport logs the subject ("Your sign-in code: 123456") and the text
+// ("Your sign-in code is 123456. ..."), not a `code` field, so the code is read from those.
+function codeFromLine(line) {
+  const entry = JSON.parse(line);
+  if (typeof entry.code === 'string') return entry.code;
+  const match = /sign-in code:? (?:is )?(\d{4,10})/.exec(`${entry.subject ?? ''} ${entry.text ?? ''}`);
+  assert.ok(match, 'no sign-in code in the Tunnus log line');
+  return match[1];
+}
+
+// Waits for a sign-in code logged after the first `baseline` code lines.
+async function nextCode(baseline) {
+  for (let i = 0; i < 40; i++) {
+    const lines = codeLines();
+    if (lines.length > baseline) return codeFromLine(lines[lines.length - 1]);
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error('no new sign-in code appeared in the Tunnus log');
 }
 
 // 1. Unauthenticated visit is sent to the provider.
@@ -50,9 +68,16 @@ const uid = /action="([^"]+)\/email"/.exec(p.body)?.[1];
 assert.ok(uid, 'provider email form not found');
 
 // 2. Email, then the emailed code.
+const baseline = codeLines().length;
 await go(`${idp}${uid}/email`, form({ email }));
-await new Promise((r) => setTimeout(r, 500));
-p = await go(`${idp}${uid}/code`, form({ code: latestCode() }));
+p = await go(`${idp}${uid}/code`, form({ code: await nextCode(baseline) }));
+
+// A new address signs up: Tunnus asks for a display name once the code is accepted.
+const nameAction = /action="([^"]+)\/name"/.exec(p.body)?.[1];
+if (nameAction) {
+  const action = new URL(nameAction.replace(/&amp;/g, '&'), p.url).href;
+  p = await go(action, form({ name: 'E2E User' }));
+}
 assert.ok(p.url.startsWith(`${hub}/`), `expected return to hub, got ${p.url}`);
 assert.equal(p.res.status, 200);
 

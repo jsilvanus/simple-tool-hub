@@ -3,6 +3,8 @@ name: tunnus-e2e
 on:
   push:
     branches: [main]
+  pull_request:
+    paths: ['test/e2e/**', '.github/workflows/tunnus-e2e.yml']
 jobs:
   e2e:
     runs-on: ubuntu-latest
@@ -32,7 +34,8 @@ jobs:
           docker run -d --name tunnus --network host \
             -e ISSUER=http://127.0.0.1:4000/id -e PORT=4000 \
             -e DATABASE_URL=postgres://tunnus:tunnus_password@127.0.0.1:5432/tunnus \
-            -e CLIENTS_FILE=/clients.json -e KEY_ENCRYPTION_SECRET=e2e-key-secret -e COOKIE_SECRETS=e2e-cookie-secret \
+            -e CLIENTS_FILE=/clients.json -e KEY_ENCRYPTION_SECRET=e2e-not-a-real-key-encryption-secret-000 \
+            -e COOKIE_SECRETS=e2e-not-a-real-cookie-secret-000 \
             -e SIGNUP_EMAIL_ALLOW='*@example.org' -e DEFAULT_GROUPS=all -e MAIL_PROVIDER=console \
             -v "$PWD/test/e2e/clients.json:/clients.json:ro" "$TUNNUS_IMAGE"
           curl -sf --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:4000/id/.well-known/openid-configuration >/dev/null
