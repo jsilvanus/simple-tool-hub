@@ -8,9 +8,9 @@ import { pinoHttp } from 'pino-http';
 import client from 'prom-client';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { createOAuthGate } from './auth/index.js';
+import { createOAuthGate, getUser } from './auth/index.js';
 import { createCatalogue } from './catalogue/index.js';
-import { registerCapabilityTools } from './catalogue/tools.js';
+import { registerCapabilityTools, registerDirectTools, TOOLS_LIST_CACHE_HINT } from './catalogue/tools.js';
 import { createAdminRouter } from './admin/api.js';
 import { createInvoker, parseInvokeLimits } from './invoke.js';
 import { createUserLimiter } from './limits.js';
@@ -99,9 +99,25 @@ export function createApp({
     next();
   });
 
-  const mcpHandler = createMcpHandler(() => {
-    const server = new McpServer({ name: 'toolhub-gateway', version: PKG.version });
+  // Direct-mode warnings are logged once per skipped capability, not once per request.
+  const warnedSkips = new Set();
+  const onSkip = (skip) => {
+    const key = `${skip.capability}|${skip.reason}`;
+    if (warnedSkips.has(key)) return;
+    warnedSkips.add(key);
+    logger.warn({ capability: skip.capability, name: skip.name, reason: skip.reason }, 'direct tool skipped');
+  };
+  // A fresh server per request, so the tool list can depend on the caller. The caller's user comes
+  // from the transport's authInfo (set by the auth gate); without AUTH_MODE=oauth there is no user.
+  const mcpHandler = createMcpHandler((ctx) => {
+    const server = new McpServer(
+      { name: 'toolhub-gateway', version: PKG.version },
+      { cacheHints: TOOLS_LIST_CACHE_HINT },
+    );
     registerCapabilityTools(server, { catalogue, invoker });
+    registerDirectTools(server, {
+      catalogue, invoker, config, user: getUser({ authInfo: ctx.authInfo }), onSkip,
+    });
     configureServer?.(server);
     return server;
   }, {
@@ -111,6 +127,11 @@ export function createApp({
     onerror: (err) => logger.error({ err }, 'mcp handler error'),
   });
   const mcpNode = toNodeHandler(mcpHandler, { onerror: (err) => logger.error({ err }, 'mcp transport error') });
+  // Any catalogue change (discovery, approval) reaches every open subscriptions/listen stream as
+  // notifications/tools/list_changed. The notice carries no data, so clients simply list again.
+  if (typeof catalogue.onChange === 'function') {
+    catalogue.onChange(() => mcpHandler.notify.toolsChanged());
+  }
 
   const r = express.Router();
   r.use((_req, res, next) => {

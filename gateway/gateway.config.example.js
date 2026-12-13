@@ -1,6 +1,8 @@
 // Copy to gateway.config.js (or point GATEWAY_CONFIG at your own file).
 // Secrets are never written here: auth refers to environment variables by name.
 export default {
+  // 'generic' (default) or 'direct'; a server's own exposeTools overrides it.
+  exposeTools: 'generic',
   servers: [
     {
       id: 'example-docs',

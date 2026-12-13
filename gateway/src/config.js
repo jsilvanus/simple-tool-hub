@@ -16,18 +16,22 @@ import { pathToFileURL } from 'node:url';
  * @typedef {{ timeoutMs: number, maxResultBytes: number }} ServerLimits
  * @typedef {{ id: string, title: string, description: string, enabled: boolean, transport: HttpTransport,
  *   groups: string[], auth: ServerAuth, tools: ToolFilter, policy: ServerPolicy, limits: ServerLimits,
- *   capabilityProvider: boolean, trustUpdates: boolean, requireApproval: boolean }} ServerConfig
- * @typedef {{ servers: ServerConfig[] }} GatewayConfig
+ *   capabilityProvider: boolean, trustUpdates: boolean, requireApproval: boolean,
+ *   exposeTools: ExposeTools | null }} ServerConfig
+ *   (`exposeTools` null means inherit the gateway default)
+ * @typedef {'generic' | 'direct'} ExposeTools
+ * @typedef {{ servers: ServerConfig[], exposeTools: ExposeTools }} GatewayConfig
  */
 
 const ID_RE = /^[a-z0-9-]+$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
-const TOP_KEYS = ['servers'];
+const TOP_KEYS = ['servers', 'exposeTools'];
+const EXPOSE_MODES = Object.freeze(['generic', 'direct']);
 const SERVER_KEYS = [
   'id', 'title', 'description', 'enabled', 'transport', 'groups', 'auth', 'tools', 'policy', 'limits',
-  'capabilityProvider', 'trustUpdates', 'requireApproval',
+  'capabilityProvider', 'trustUpdates', 'requireApproval', 'exposeTools',
 ];
 
 function fail(msg) {
@@ -80,6 +84,17 @@ function optionalPositiveInt(v, fallback, where) {
   if (v === undefined) return fallback;
   if (!Number.isInteger(v) || v <= 0) fail(`${where} must be a positive integer`);
   return v;
+}
+
+/**
+ * @param {any} v
+ * @param {string} where
+ * @returns {ExposeTools | undefined}
+ */
+function exposeMode(v, where) {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string' || !EXPOSE_MODES.includes(v)) fail(`${where} must be one of ${EXPOSE_MODES.join(', ')}`);
+  return /** @type {ExposeTools} */ (v);
 }
 
 /** @param {any} v @param {string} where @returns {string[]} */
@@ -261,6 +276,7 @@ function normalizeServer(raw, index, env) {
     capabilityProvider: optionalBool(raw.capabilityProvider, false, `${at}.capabilityProvider`),
     trustUpdates: optionalBool(raw.trustUpdates, false, `${at}.trustUpdates`),
     requireApproval: optionalBool(raw.requireApproval, true, `${at}.requireApproval`),
+    exposeTools: exposeMode(raw.exposeTools, `${at}.exposeTools`) ?? null,
   };
 }
 
@@ -291,7 +307,18 @@ export function validateConfig(raw, { env = process.env } = {}) {
     ids.add(normalized.id);
     return normalized;
   });
-  return deepFreeze({ servers });
+  return deepFreeze({ servers, exposeTools: exposeMode(raw.exposeTools, 'exposeTools') ?? 'generic' });
+}
+
+/**
+ * How a server's capabilities are exposed to AI clients: its own `exposeTools` when set, otherwise
+ * the gateway default. See docs/mcp-gateway-plan.md section 4.
+ * @param {Readonly<GatewayConfig>} config
+ * @param {Readonly<ServerConfig>} server
+ * @returns {ExposeTools}
+ */
+export function effectiveExposeTools(config, server) {
+  return server.exposeTools ?? config.exposeTools;
 }
 
 /**

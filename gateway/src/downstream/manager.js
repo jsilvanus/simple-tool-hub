@@ -11,6 +11,8 @@ const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.
 export const DEFAULT_REFRESH_INTERVAL_MS = 10 * 60_000;
 export const BACKOFF_CAP_MS = 10 * 60_000;
 export const DEFAULT_BACKOFF_BASE_MS = 30_000;
+/** Trailing debounce for a downstream tools/list_changed before the gateway re-discovers the server. */
+export const DEFAULT_LIST_CHANGED_DEBOUNCE_MS = 2_000;
 /** Consecutive failures before a server is reported `down` (before that it is `degraded`). */
 export const DOWN_AFTER_FAILURES = 3;
 /** Upper bound on tools/list pages for one server, a guard against cursors that never end. */
@@ -155,6 +157,7 @@ export function parseProviderPage(result) {
  *   onToolsChanged?: (serverId: string, tools: readonly object[]) => void,
  *   backoffBaseMs?: number,
  *   backoffCapMs?: number,
+ *   listChangedDebounceMs?: number,
  * }} deps
  */
 export function createDownstreamManager({
@@ -166,6 +169,7 @@ export function createDownstreamManager({
   onToolsChanged = () => {},
   backoffBaseMs = DEFAULT_BACKOFF_BASE_MS,
   backoffCapMs = BACKOFF_CAP_MS,
+  listChangedDebounceMs = DEFAULT_LIST_CHANGED_DEBOUNCE_MS,
 }) {
   const refreshIntervalMs = parseRefreshInterval(env.GATEWAY_REFRESH_INTERVAL_MS);
   const states = new Map();
@@ -238,18 +242,20 @@ export function createDownstreamManager({
     const { server } = state;
     const client = new Client({ name: 'toolhub-gateway', version: PKG.version }, {
       versionNegotiation: { mode: 'auto', probe: { timeoutMs: server.limits.timeoutMs } },
-      // A provider's tools/list_changed refreshes both its plain tools and its cp_list items.
-      // Only for provider servers, so an ordinary server's behaviour is unchanged.
-      ...(server.capabilityProvider ? {
-        listChanged: {
-          tools: {
-            autoRefresh: false,
-            onChanged: (error) => {
-              if (!error) discoverState(state).catch(() => {});
-            },
+      // Every server's tools/list_changed triggers a re-discovery, debounced. The SDK delivers it over
+      // subscriptions/listen (2026) or the standalone stream (2025), and only when the server
+      // advertises tools.listChanged. For a provider the re-discovery also refreshes its cp_list items.
+      listChanged: {
+        tools: {
+          autoRefresh: false,
+          debounceMs: listChangedDebounceMs,
+          onChanged: (error) => {
+            if (error || stopped || !state.server.enabled) return;
+            logger.info({ serverId: server.id }, 'downstream tools changed; refreshing');
+            discoverState(state).catch(() => {});
           },
         },
-      } : {}),
+      },
     });
     client.onclose = () => {
       if (state.client === client) state.client = null;

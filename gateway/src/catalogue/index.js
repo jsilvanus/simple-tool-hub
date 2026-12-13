@@ -63,6 +63,22 @@ export function createCatalogue({
   const records = new Map();
   /** Servers that have completed at least one successful discovery. */
   const primed = new Set();
+  /** Bumped on every change to the records or their approval state. */
+  let version = 0;
+  /** @type {Set<(version: number) => void>} */
+  const listeners = new Set();
+
+  /** Records a change and tells the listeners (the gateway's list_changed fan-out). */
+  function changed() {
+    version += 1;
+    for (const listener of listeners) {
+      try {
+        listener(version);
+      } catch (err) {
+        logger.error({ err: String(/** @type {any} */ (err)?.message ?? err) }, 'catalogue listener failed');
+      }
+    }
+  }
 
   /** @param {string} serverId @returns {Readiness} */
   function readinessOf(serverId) {
@@ -152,6 +168,7 @@ export function createCatalogue({
     for (const record of held) {
       logger.warn({ capability: record.id, status: record.status }, 'capability hidden until approved');
     }
+    changed();
   }
 
   /**
@@ -236,13 +253,27 @@ export function createCatalogue({
     if (!record) return null;
     const pin = pins.get(capabilityId);
     if (pin) pin.approvedHash = record.schemaHash;
+    const wasApproved = record.status === 'approved';
     record.status = 'approved';
     logger.info({ capability: capabilityId }, 'capability approved');
+    if (!wasApproved) changed();
     return { id: capabilityId, status: 'approved' };
   }
 
   return {
     ingest,
+    /** Counter of catalogue changes since start; a change is any ingest that moved the records. */
+    get version() {
+      return version;
+    },
+    /**
+     * Calls `listener(version)` after every change. Returns an unsubscribe function.
+     * @param {(version: number) => void} listener
+     */
+    onChange(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     visibleCapabilities,
     canUse,
     describe,
