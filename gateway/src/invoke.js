@@ -27,6 +27,39 @@ export function notFound() {
 }
 
 /**
+ * Provider error codes (docs/capability-provider-v1.md section 2.4) and the gateway's code for each.
+ * Any other code is `unavailable`.
+ */
+const PROVIDER_ERROR_CODES = Object.freeze({
+  unknown_capability: 'not_found',
+  invalid_arguments: 'invalid_arguments',
+  account_required: 'account_required',
+  forbidden: 'forbidden',
+  unavailable: 'unavailable',
+});
+
+/** @param {unknown} code */
+export function mapProviderErrorCode(code) {
+  return typeof code === 'string' && Object.hasOwn(PROVIDER_ERROR_CODES, code)
+    ? PROVIDER_ERROR_CODES[/** @type {keyof typeof PROVIDER_ERROR_CODES} */ (code)]
+    : 'unavailable';
+}
+
+/**
+ * The answer for a `requiresAccount` capability. Connected accounts arrive in phase 9, so the status
+ * is always `unavailable` for now.
+ * @returns {import('@modelcontextprotocol/server').CallToolResult & { structuredContent: { error: string, status: string, message: string } }}
+ */
+export function accountUnavailable() {
+  const message = 'this capability needs a connected account, which is not available yet';
+  return {
+    isError: true,
+    content: [{ type: 'text', text: message }],
+    structuredContent: { error: 'unavailable', status: 'unavailable', message },
+  };
+}
+
+/**
  * A tool error with a fixed code. `structuredContent` carries the code for machine callers.
  * @param {string} code
  * @param {string} message
@@ -282,10 +315,22 @@ export function createInvoker({
       return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
     }
     const capability = catalogue.describe(user, capabilityId);
-    if (!capability || capability.readiness !== 'ready') {
+    if (!capability) {
+      return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
+    }
+    if (capability.requiresAccount !== undefined) {
+      return {
+        outcome: /** @type {const} */ ('error'),
+        server: capability.serverId,
+        errorClass: 'unavailable',
+        result: accountUnavailable(),
+      };
+    }
+    if (capability.readiness !== 'ready') {
       return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
     }
     const server = capability.serverId;
+    const isProvider = capability.source === 'provider';
 
     const entry = validators.get(capability.schemaHash, capability.inputSchema);
     if (!entry.validate) {
@@ -312,7 +357,18 @@ export function createInvoker({
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
       if (!manager) throw new DownstreamUnavailableError(server);
-      const raw = await manager.callTool(server, capability.toolName, input, { signal: combined, onprogress });
+      // A provider item goes through the server's cp_invoke; a plain tool is called by its name.
+      const raw = isProvider
+        ? await manager.invokeProvider(server, capability.toolName, input, { signal: combined, onprogress })
+        : await manager.callTool(server, capability.toolName, input, { signal: combined, onprogress });
+      const providerCode = isProvider && raw.isError === true ? raw.structuredContent?.error : undefined;
+      if (typeof providerCode === 'string') {
+        // The provider's own failure: its code mapped to the gateway's code, its message cleaned.
+        const code = mapProviderErrorCode(providerCode);
+        const message = clean(typeof raw.structuredContent.message === 'string' ? raw.structuredContent.message : '', 200)
+          || `the capability failed with ${code}`;
+        return { outcome: /** @type {const} */ ('tool_error'), server, errorClass: code, result: toolError(code, message) };
+      }
       const result = capResult(raw, limits?.maxResultBytes ?? 262144);
       /** @type {'ok' | 'tool_error'} */
       const outcome = raw.isError === true ? 'tool_error' : 'ok';

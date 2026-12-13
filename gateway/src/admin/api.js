@@ -40,6 +40,7 @@ export function createAdminRouter({ token, manager, catalogue, logger }) {
       title: s.title,
       enabled: s.enabled,
       health: s.health,
+      healthReasons: s.healthReasons,
       available: s.available,
       toolCount: s.toolCount,
       lastError: s.lastError,
@@ -57,7 +58,9 @@ export function createAdminRouter({ token, manager, catalogue, logger }) {
     try {
       const s = await manager.discover(req.params.id);
       logger.info({ serverId: s.id, health: s.health }, 'admin refreshed server');
-      res.json({ id: s.id, health: s.health, available: s.available, toolCount: s.toolCount, lastError: s.lastError });
+      res.json({
+        id: s.id, health: s.health, healthReasons: s.healthReasons, available: s.available, toolCount: s.toolCount, lastError: s.lastError,
+      });
     } catch {
       res.status(404).json({ error: 'unknown server' });
     }
