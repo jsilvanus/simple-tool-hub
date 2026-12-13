@@ -302,3 +302,47 @@ test('a 2026-era server reconnects with its stored discover verdict after an out
     await restarted?.stop();
   }
 });
+
+test('a degraded server reconnects lazily on callTool once it is reachable again', async () => {
+  const fx = await startStatelessServer();
+  const manager = makeManager([entry('stateless', fx.url)]);
+  let restarted = null;
+  try {
+    await manager.start();
+    assert.equal(manager.getStatus('stateless').health, 'ok');
+
+    // One failed refresh makes the server degraded: the session is gone, but it is not yet down.
+    await fx.stop();
+    await manager.discover('stateless');
+    assert.equal(manager.getStatus('stateless').health, 'degraded');
+
+    // Still unreachable: the lazy attempt fails and the call is refused as unavailable.
+    await assert.rejects(manager.callTool('stateless', 'sum', { a: 1, b: 2 }), DownstreamUnavailableError);
+
+    restarted = await startStatelessServer({ port: fx.port });
+    const result = await manager.callTool('stateless', 'sum', { a: 1, b: 2 });
+    assert.equal(result.content[0].text, '3');
+    assert.equal(manager.getStatus('stateless').health, 'ok');
+    assert.equal(manager.getStatus('stateless').available, true);
+  } finally {
+    await manager.stop();
+    await restarted?.stop();
+  }
+});
+
+test('a down server fails fast on callTool without attempting a connection', async () => {
+  const fx = await startLegacyServer();
+  const manager = makeManager([entry('legacy', fx.url)]);
+  try {
+    await manager.start();
+    await fx.stop();
+    for (let i = 0; i < 3; i += 1) await manager.discover('legacy');
+    assert.equal(manager.getStatus('legacy').health, 'down');
+
+    const before = manager.getStatus('legacy').lastAttemptAt;
+    await assert.rejects(manager.callTool('legacy', 'echo', { text: 'x' }), DownstreamUnavailableError);
+    assert.equal(manager.getStatus('legacy').lastAttemptAt, before, 'no reconnect was attempted');
+  } finally {
+    await manager.stop();
+  }
+});

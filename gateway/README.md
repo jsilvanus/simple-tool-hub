@@ -30,6 +30,8 @@ Copy [gateway.config.example.js](gateway.config.example.js) to `gateway.config.j
 | `GATEWAY_ALLOW_INSECURE_DOWNSTREAM` | Set to `true` to allow `http://` downstream URLs, and an `http://` `OIDC_ISSUER` or `GATEWAY_RESOURCE_URL`, only for loopback and private hosts. |
 | `GATEWAY_ADMIN_TOKEN` | Bearer token for the admin API used by `gateway-admin` (see [Admin CLI](#admin-cli)). Unset means the admin routes do not exist and answer 404. |
 | `GATEWAY_REFRESH_INTERVAL_MS` | Downstream discovery interval in milliseconds, default `600000`, minimum `1000`. |
+| `GATEWAY_RATE_LIMIT_PER_MIN` | Calls to `invoke_capability` per user in any sliding minute, default `60`, positive integer. Counted per `sub` (`anonymous` when `AUTH_MODE=none`). |
+| `GATEWAY_MAX_CONCURRENT` | `invoke_capability` calls one user may have in flight at once, default `4`, positive integer. |
 
 Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document.
 
@@ -73,11 +75,11 @@ Each entry in `servers`:
 
 - **Discovery** lists tools across every `tools/list` page. Each request is bounded by `limits.timeoutMs`. Tools are sorted by name, and `onToolsChanged(serverId, tools)` fires only when the list actually changes.
 - **Refresh** runs every `GATEWAY_REFRESH_INTERVAL_MS` (default 600000, minimum 1000). Failures back off exponentially from 30 s, capped at 10 min.
-- **Health** is `ok`, then `degraded` after one failure, then `down` after three consecutive failures. A `down` server keeps its last known tools, but `available` is false and `callTool` refuses it with `DownstreamUnavailableError`. Failures never throw out of the refresh loop.
+- **Health** is `ok`, then `degraded` after one failure, then `down` after three consecutive failures. A `down` server keeps its last known tools, but `available` is false and `callTool` refuses it with `DownstreamUnavailableError`. A `degraded` server whose session was dropped gets one lazy reconnect when `callTool` is called, shared with any concurrent caller; if that fails the call is refused the same way. Failures never throw out of the refresh loop.
 - **Auth** (`src/downstream/auth.js`): `none`; `header` (the value is read from `valueEnv` at request time); `client_credentials` (token from `tokenUrl`, or OIDC discovery of `issuer`, sent with `client_secret_basic` plus `resource` and `scope`). Tokens are cached until 60 s before expiry, concurrent callers share one fetch, and a 401 drops the cached token. Secrets and tokens are never logged.
 - **Logging** records serverId, health and error names only. Tool arguments and results are never logged.
 
-Methods: `start()` (resolves after the first attempt for each enabled server), `stop()`, `discover(id)`, `getStatus(id)`, `listStatus()`, `getTools(id)` (null for an unknown id), `callTool(id, name, args, { signal })`.
+Methods: `start()` (resolves after the first attempt for each enabled server), `stop()`, `discover(id)`, `getStatus(id)`, `listStatus()`, `getTools(id)` (null for an unknown id), `callTool(id, name, args, { signal, onprogress })`. `onprogress` receives the downstream's progress notifications for that call.
 
 ## Capability catalogue
 
@@ -93,6 +95,55 @@ Methods: `start()` (resolves after the first attempt for each enabled server), `
 
 - `search_capabilities({ query, server?, limit? })` returns `{ items: [{ id, title, summary, server, readiness }] }`. Scoring is keyword matching: an id match scores 3, a title match 2 and a description match 1 for each term. Results are ordered by score, then id. `limit` defaults to 20 and is capped at 50.
 - `describe_capability({ id })` returns the full record. A hidden tool and an unknown id get the same "Capability not found." error.
+- `invoke_capability({ id, arguments? })` calls a capability; see [Invoke](#invoke).
+
+## Invoke
+
+`src/invoke.js` implements `invoke_capability`. Each call:
+
+1. Takes a slot from the caller's per-user limits (below). A refused call is never sent downstream.
+2. Re-checks visibility with `catalogue.canUse(user, id)`, and that the capability is `ready`. Hidden, unknown and unavailable ids all get the same `Capability not found.` tool error, with no `structuredContent`.
+3. Validates `arguments` against the pinned `inputSchema` with Ajv (JSON Schema 2020-12, `strict: false`). Compiled validators are cached by `schemaHash`, up to 256 entries. A schema that does not compile gives `invalid_schema`.
+4. Calls the downstream tool with `limits.timeoutMs` as its own deadline. The call's abort signal combines the timeout with the client's cancellation (`ctx.mcpReq.signal`). Downstream progress notifications are forwarded to the caller under its progress token.
+5. Passes `content`, `structuredContent` and `isError` through unchanged, subject to the result size cap.
+
+**Failures** are tool results with `isError: true` and `structuredContent: { error, message }`. The gateway never throws them as protocol errors.
+
+| `error` | When | Audit `outcome` |
+|---|---|---|
+| `rate_limited` | Per-user rate or concurrency limit reached. No downstream call. | `rate_limited` |
+| `invalid_arguments` | Ajv rejected `arguments`. The message lists at most five issues as a path and rule, never a value. | `invalid` |
+| `invalid_schema` | The pinned input schema does not compile. | `error` |
+| `timeout` | `limits.timeoutMs` passed, including the SDK's own request timeout. | `timeout` |
+| `unavailable` | The downstream server became unavailable before the call. | `error` |
+| `downstream_error` | A downstream JSON-RPC or protocol error (for example `-32021`, `-32042`), or any other failed call. The message gives the code, never the downstream text. | `error` |
+
+A downstream tool that returns `isError: true` is a normal result with `isError` kept, and is audited as `tool_error`.
+
+**Result size cap:** a result whose JSON is over `limits.maxResultBytes` loses `structuredContent`. Text blocks are cut at whole code points to fit, and each non-text block that does not fit is replaced by a short text note. A final text block says `[result truncated at N bytes]`. The reserved space for these notes is 512 bytes, so a cap below that can be exceeded by the notes alone.
+
+**Cancellation:** the gateway sees a cancel only when the HTTP connection to it closes. In stateless mode the SDK does not route a `notifications/cancelled` POST to a call already in flight on another request, so a client that only aborts its promise leaves the downstream call running until it finishes or times out.
+
+**Per-user limits** (in memory, `src/limits.js`): a sliding one-minute window of `GATEWAY_RATE_LIMIT_PER_MIN` calls and a cap of `GATEWAY_MAX_CONCURRENT` in flight, keyed by `sub`. Keys with no recent calls and nothing in flight are swept about once a minute. Limit state is lost on restart and is not shared between gateway instances.
+
+## Audit and data held
+
+Every `invoke_capability` call writes one line through the gateway logger at `info`:
+
+```json
+{"audit":"invoke","sub":"<user sub>","capability":"<serverId>.<toolName>","server":"<serverId>","outcome":"ok","durationMs":12}
+```
+
+`outcome` is `ok`, `tool_error`, `denied`, `invalid`, `rate_limited`, `timeout` or `error`. `errorClass` is added when there is a failure: a fixed code such as `invalid_arguments`, `timeout`, `unavailable`, `downstream_error`, `cancelled`, `rate_limited` or `internal`. `server` is `null` for a denied or rate-limited call, where the server is not disclosed. Audit lines never contain arguments, results, tokens, emails or downstream messages. The capability id is the caller's id, at most 128 characters. Lines go to stdout (the JSON logger); retention is the log collector's job until the database arrives in phase 7 (`AUDIT_RETENTION_DAYS`).
+
+**Data the gateway holds about a user:**
+
+- `sub` and `email` from the verified token, for the length of one request. `email` is not stored or logged by the invoke path.
+- Per-user limit counters, keyed by `sub`, in memory only.
+- Audit lines with `sub` and capability id, in the log stream.
+- Account labels and connected-account rows arrive with later phases and will be listed here when they do.
+
+Deployments should name these in their privacy notice.
 
 ## Admin CLI
 

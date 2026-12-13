@@ -12,6 +12,8 @@ import { createOAuthGate } from './auth/index.js';
 import { createCatalogue } from './catalogue/index.js';
 import { registerCapabilityTools } from './catalogue/tools.js';
 import { createAdminRouter } from './admin/api.js';
+import { createInvoker, parseInvokeLimits } from './invoke.js';
+import { createUserLimiter } from './limits.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
 
@@ -66,6 +68,14 @@ export function createApp({
     isAvailable: (serverId) => Boolean(manager?.getTools(serverId)?.available),
   });
   const adminToken = env.GATEWAY_ADMIN_TOKEN || '';
+  // Built once per app, not per MCP server instance: the per-user limits must be shared across requests.
+  const invoker = createInvoker({
+    catalogue,
+    manager,
+    config,
+    logger,
+    limiter: createUserLimiter(parseInvokeLimits(env)),
+  });
 
   const app = express();
   app.disable('x-powered-by');
@@ -91,7 +101,7 @@ export function createApp({
 
   const mcpHandler = createMcpHandler(() => {
     const server = new McpServer({ name: 'toolhub-gateway', version: PKG.version });
-    registerCapabilityTools(server, { catalogue });
+    registerCapabilityTools(server, { catalogue, invoker });
     configureServer?.(server);
     return server;
   }, {

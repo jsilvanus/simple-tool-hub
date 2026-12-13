@@ -160,7 +160,7 @@ test('a valid token passes and tools/list works', async () => {
   const client = await connectClient(h, signRs256(key, claims({ iss: issuer.url })));
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ['describe_capability', 'search_capabilities']);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ['describe_capability', 'invoke_capability', 'search_capabilities']);
   } finally {
     await client.close().catch(() => {});
     await h.close();

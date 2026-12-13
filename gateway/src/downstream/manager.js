@@ -338,17 +338,29 @@ export function createDownstreamManager({
     /**
      * Calls a tool on a downstream server. Throws DownstreamUnavailableError when the server is not
      * available, and the SDK's error when the call fails. Errors are not translated here.
+     *
+     * A `degraded` server whose session was dropped gets one lazy reconnect (the same discovery the
+     * refresh loop runs, shared with concurrent callers) before the call is refused. A `down` server
+     * fails fast. `onprogress` receives the downstream's progress notifications for this call.
+     *
+     * @param {string} serverId
+     * @param {string} name
+     * @param {Record<string, unknown> | undefined} args
+     * @param {{ signal?: AbortSignal, onprogress?: (progress: { progress: number, total?: number, message?: string }) => void }} [options]
      */
-    async callTool(serverId, name, args, { signal } = /** @type {{ signal?: AbortSignal }} */ ({})) {
+    async callTool(serverId, name, args, { signal, onprogress } = {}) {
       const state = mustState(serverId);
       if (stopped) throw new Error('downstream manager is stopped');
+      if (!state.client && state.health !== 'down') {
+        await discoverState(state);
+      }
       if (!state.available || !state.client) throw new DownstreamUnavailableError(serverId);
       if (typeof name !== 'string' || !state.tools.some((tool) => tool.name === name)) {
         throw new Error(`unknown tool "${String(name).slice(0, 100)}" on server "${serverId}"`);
       }
       return state.client.callTool(
         { name, arguments: args ?? {} },
-        { signal, timeout: state.server.limits.timeoutMs },
+        { signal, onprogress, timeout: state.server.limits.timeoutMs },
       );
     },
   };

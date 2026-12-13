@@ -6,6 +6,7 @@
  * `Authorization: Bearer <token>`).
  */
 import http from 'node:http';
+import { Buffer } from 'node:buffer';
 
 /** Closes keep-alive sockets too, so the port is free and close() resolves. @returns {Promise<void>} */
 function closeServer(server) {
@@ -22,6 +23,10 @@ export const STATELESS_TOOLS = [
   { name: 'get_time', description: 'Return the current time as an ISO string.', annotations: { readOnlyHint: true } },
   { name: 'delete_file', description: 'Delete a file.', annotations: { destructiveHint: true } },
   { name: 'sum', description: 'Add two numbers.' },
+  { name: 'slow', description: 'Wait for the given milliseconds, reporting progress first.' },
+  { name: 'blob', description: 'Return a text block and an image block of the given sizes.' },
+  { name: 'structured', description: 'Return structuredContent and a text summary.' },
+  { name: 'fail', description: 'Return a tool error result.' },
 ];
 
 function buildServer() {
@@ -39,6 +44,41 @@ function buildServer() {
     description: STATELESS_TOOLS[2].description,
     inputSchema: z.object({ a: z.number(), b: z.number() }),
   }, async ({ a, b }) => ({ content: [{ type: 'text', text: String(a + b) }] }));
+  server.registerTool('slow', {
+    description: STATELESS_TOOLS[3].description,
+    inputSchema: z.object({ ms: z.number().int().min(0).max(60000) }),
+  }, async ({ ms }, ctx) => {
+    const token = /** @type {any} */ (ctx.mcpReq)._meta?.progressToken;
+    if (token !== undefined) {
+      await ctx.mcpReq.notify({ method: 'notifications/progress', params: { progressToken: token, progress: 1, total: 2, message: 'halfway' } });
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve({ content: [{ type: 'text', text: `slept ${ms}` }] }), ms);
+      ctx.mcpReq.signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(new Error('aborted'));
+      }, { once: true });
+    });
+  });
+  server.registerTool('blob', {
+    description: STATELESS_TOOLS[4].description,
+    inputSchema: z.object({ chars: z.number().int().min(0).max(1_000_000), imageBytes: z.number().int().min(0).max(1_000_000) }),
+  }, async ({ chars, imageBytes }) => ({
+    content: [
+      { type: 'text', text: 'a'.repeat(chars) },
+      { type: 'image', data: Buffer.alloc(imageBytes, 7).toString('base64'), mimeType: 'image/png' },
+    ],
+  }));
+  server.registerTool('structured', {
+    description: STATELESS_TOOLS[5].description,
+    inputSchema: z.object({ value: z.string() }),
+  }, async ({ value }) => ({
+    content: [{ type: 'text', text: `value ${value}` }],
+    structuredContent: { value },
+  }));
+  server.registerTool('fail', {
+    description: STATELESS_TOOLS[6].description,
+  }, async () => ({ isError: true, content: [{ type: 'text', text: 'boom' }] }));
   return server;
 }
 
