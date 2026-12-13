@@ -37,22 +37,64 @@ async function go(url, init = {}) {
 }
 const form = (data) => ({ method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(data) });
 
-function latestCode() {
-  const lines = execSync(logsCmd, { encoding: 'utf8' }).split('\n').filter((l) => l.includes('sign-in code'));
-  assert.ok(lines.length, 'no sign-in code in Tunnus logs');
-  return JSON.parse(lines.at(-1)).code;
+function codeLines() {
+  return execSync(logsCmd, { encoding: 'utf8' }).split('\n').filter((l) => l.includes('sign-in code'));
+}
+
+// The console mail transport logs the subject ("Your sign-in code: 123456") and the text
+// ("Your sign-in code is 123456. ..."), not a `code` field, so the code is read from those.
+function codeFromLine(line) {
+  const entry = JSON.parse(line);
+  if (typeof entry.code === 'string') return entry.code;
+  const match = /sign-in code:? (?:is )?(\d{4,10})/.exec(`${entry.subject ?? ''} ${entry.text ?? ''}`);
+  assert.ok(match, 'no sign-in code in the Tunnus log line');
+  return match[1];
+}
+
+// Waits for a sign-in code logged after the first `baseline` code lines.
+async function nextCode(baseline) {
+  for (let i = 0; i < 40; i++) {
+    const lines = codeLines();
+    if (lines.length > baseline) return codeFromLine(lines[lines.length - 1]);
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error('no new sign-in code appeared in the Tunnus log');
+}
+
+// The first form on a Tunnus interaction page that the sign-in flow knows how to submit. The
+// whole action is taken (it ends in the step name), so the POST goes to that step.
+function formOn(body, pageUrl) {
+  for (const match of body.matchAll(/<form[^>]*\baction="([^"]+)"/g)) {
+    const action = new URL(match[1].replace(/&amp;/g, '&'), pageUrl).href;
+    const path = new URL(action).pathname;
+    for (const kind of ['email', 'code', 'name', 'continue', 'confirm']) {
+      if (path.endsWith(`/${kind}`)) return { action, kind };
+    }
+  }
+  return null;
 }
 
 // 1. Unauthenticated visit is sent to the provider.
 let p = await go(`${hub}/`);
 assert.ok(p.url.startsWith(`${idp}/`), `expected redirect to provider, got ${p.url}`);
-const uid = /action="([^"]+)\/email"/.exec(p.body)?.[1];
-assert.ok(uid, 'provider email form not found');
 
-// 2. Email, then the emailed code.
-await go(`${idp}${uid}/email`, form({ email }));
-await new Promise((r) => setTimeout(r, 500));
-p = await go(`${idp}${uid}/code`, form({ code: latestCode() }));
+// 2. Follows Tunnus's interaction steps until the hub is reached: email, the emailed code, the
+// display name a new address supplies, then consent (skipped for first-party clients) or continue.
+let baseline = 0;
+for (let step = 0; step < 10 && !p.url.startsWith(`${hub}/`); step++) {
+  const next = formOn(p.body, p.url);
+  if (!next) break;
+  if (next.kind === 'email') {
+    baseline = codeLines().length;
+    p = await go(next.action, form({ email }));
+  } else if (next.kind === 'code') {
+    p = await go(next.action, form({ code: await nextCode(baseline) }));
+  } else if (next.kind === 'name') {
+    p = await go(next.action, form({ name: 'E2E User' }));
+  } else {
+    p = await go(next.action, form({}));
+  }
+}
 assert.ok(p.url.startsWith(`${hub}/`), `expected return to hub, got ${p.url}`);
 assert.equal(p.res.status, 200);
 
