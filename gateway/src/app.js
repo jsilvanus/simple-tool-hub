@@ -8,6 +8,7 @@ import { pinoHttp } from 'pino-http';
 import client from 'prom-client';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
+import { createOAuthGate } from './auth/index.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
 
@@ -19,16 +20,31 @@ export function normalizeBasePath(value) {
 
 /**
  * Build the gateway Express app. Everything is mounted under BASE_PATH (no proxy prefix stripping needed).
- * Only AUTH_MODE=none is available in this phase.
- * @param {{ config: Readonly<import('./config.js').GatewayConfig>, env?: NodeJS.ProcessEnv, logger?: pino.Logger }} deps
+ *
+ * AUTH_MODE=none (default) serves /mcp without authentication. AUTH_MODE=oauth makes the gateway an
+ * OAuth protected resource: /mcp requires a Tunnus bearer token, and the RFC 9728 metadata document is
+ * served at `<BASE_PATH>/.well-known/oauth-protected-resource/mcp`. See src/auth/index.js.
+ *
+ * @param {object} deps
+ * @param {Readonly<import('./config.js').GatewayConfig>} deps.config
+ * @param {NodeJS.ProcessEnv} [deps.env]
+ * @param {pino.Logger} [deps.logger]
+ * @param {object} [deps.authOptions]  Test seams for the OAuth gate (`now`, `jwksMinRefreshMs`,
+ *   `groupCacheSeconds`, `fetchImpl`); see createOAuthGate.
+ * @param {(server: import('@modelcontextprotocol/server').McpServer) => void} [deps.configureServer]
+ *   Called once for each MCP server instance, to register tools. Tool callbacks get the request user
+ *   from `getUser(ctx)` (src/auth/index.js).
  * @returns {import('express').Express}
  */
-export function createApp({ config, env = process.env, logger = pino({ level: 'silent' }) }) {
+export function createApp({ config, env = process.env, logger = pino({ level: 'silent' }), authOptions, configureServer }) {
   const authMode = env.AUTH_MODE || 'none';
-  if (authMode !== 'none') {
-    throw new Error(`AUTH_MODE=${authMode} is not supported yet; only "none" is available in this release`);
+  if (authMode !== 'none' && authMode !== 'oauth') {
+    throw new Error(`AUTH_MODE=${authMode} is not supported; use "none" or "oauth"`);
   }
   const basePath = normalizeBasePath(env.BASE_PATH);
+  const gate = authMode === 'oauth'
+    ? createOAuthGate({ env, basePath, logger, options: authOptions })
+    : null;
   const metricsToken = env.METRICS_TOKEN || '';
 
   const app = express();
@@ -53,7 +69,11 @@ export function createApp({ config, env = process.env, logger = pino({ level: 's
     next();
   });
 
-  const mcpHandler = createMcpHandler(() => new McpServer({ name: 'toolhub-gateway', version: PKG.version }), {
+  const mcpHandler = createMcpHandler(() => {
+    const server = new McpServer({ name: 'toolhub-gateway', version: PKG.version });
+    configureServer?.(server);
+    return server;
+  }, {
     legacy: 'stateless',
     // SDK diagnostics are logged as fixed messages only, so no request content reaches the logs.
     logger: { debug: () => logger.debug('mcp sdk debug'), warn: () => logger.warn('mcp sdk warning') },
@@ -75,9 +95,17 @@ export function createApp({ config, env = process.env, logger = pino({ level: 's
     if (!ok) return res.status(metricsToken ? 401 : 404).end();
     res.type(registry.contentType).send(await registry.metrics());
   });
-  r.all('/mcp', async (req, res) => {
-    await mcpNode(req, res);
-  });
+  if (gate) {
+    r.get(gate.metadataRoutePath, gate.metadataHandler);
+    // requireAuth sets req.auth; toNodeHandler forwards it to the MCP handler as authInfo.
+    r.all('/mcp', gate.requireAuth, async (req, res) => {
+      await mcpNode(req, res);
+    });
+  } else {
+    r.all('/mcp', async (req, res) => {
+      await mcpNode(req, res);
+    });
+  }
 
   app.use(basePath || '/', r);
   app.use((err, req, res, _next) => {
@@ -85,6 +113,6 @@ export function createApp({ config, env = process.env, logger = pino({ level: 's
     res.status(500).type('text').send('Internal error');
   });
 
-  logger.info({ servers: config.servers.length, basePath }, 'gateway app created');
+  logger.info({ servers: config.servers.length, basePath, authMode }, 'gateway app created');
   return app;
 }

@@ -69,9 +69,9 @@ test('normalizeBasePath matches the portal rules', () => {
   assert.equal(normalizeBasePath(' /a/b '), '/a/b');
 });
 
-test('AUTH_MODE other than none fails at startup', () => {
-  assert.throws(() => createApp({ config, env: { AUTH_MODE: 'oauth' } }), /AUTH_MODE=oauth is not supported yet/);
-  assert.throws(() => createApp({ config, env: { AUTH_MODE: 'oidc' } }), /AUTH_MODE=oidc/);
+test('unknown AUTH_MODE fails at startup; oauth needs its environment (see auth.test.js)', () => {
+  assert.throws(() => createApp({ config, env: { AUTH_MODE: 'oidc' } }), /AUTH_MODE=oidc is not supported/);
+  assert.throws(() => createApp({ config, env: { AUTH_MODE: 'oauth' } }), /AUTH_MODE=oauth requires OIDC_ISSUER/);
   assert.doesNotThrow(() => createApp({ config, env: { AUTH_MODE: 'none' } }));
 });
 
