@@ -13,6 +13,9 @@ async function main() {
   const config = await loadConfig(env);
   // Validated before anything listens, so a bad value stops the process at startup.
   const retentionDays = parseRetentionDays(env);
+  if (config.providers.length > 0 && !env.DATABASE_URL) {
+    throw new Error('providers need DATABASE_URL: connected accounts are stored in the database');
+  }
   // The database is optional: without DATABASE_URL the pins are in memory and audit goes to stdout only.
   const db = env.DATABASE_URL ? await openDatabase({ url: env.DATABASE_URL }) : null;
   if (db) logger.info({ migrationsApplied: db.applied.length }, 'database ready');

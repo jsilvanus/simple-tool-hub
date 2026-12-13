@@ -236,3 +236,48 @@ drops its cached group lookups. Access tokens already issued remain valid until 
 - Tunnus does not send back-channel logout on sign-out or RP-initiated logout (section 8.3).
 - `backchannel_logout_session_required` is stored but not used by Tunnus.
 - Tunnus has no pairwise subject identifiers (section 7). A change there would need a mapping in the gateway.
+
+## 10. Connected-account providers (phase 8)
+
+A connected account is a gateway user's account at a provider that the gateway calls on the user's behalf.
+Tunnus can be one of them only after the phase 10 spike (refresh tokens for a `resource`); the settings
+below apply to any OAuth 2.0 or OIDC provider. The gateway's setup is in `gateway/README.md`,
+"Connected accounts".
+
+### 10.1 Client settings at the provider
+
+Register the gateway as a confidential client with the provider. Use one client for all connected-account
+providers of one provider, and one redirect URI per provider:
+
+- Redirect URI: `https://<gateway host><BASE_PATH>/account/callback/<provider id>`, exactly. The gateway
+  sends this value at the authorization and the token request, so it must match character for character.
+- Grant types: `authorization_code`, plus `refresh_token` when the provider issues refresh tokens (use
+  `offline_access` or the provider's equivalent in `scopes`).
+- Client authentication: `client_secret_post` or `client_secret_basic`. The secret is named by
+  `clientSecretEnv` in the config and read from the environment.
+- PKCE: S256 is sent by default. A provider that rejects PKCE needs `usePkce: false`; a provider that
+  requires it needs nothing.
+- Resource indicators (RFC 8707): if the provider supports them, the downstream server's URL goes in
+  the config's `resource`. The provider then issues tokens for that resource.
+
+### 10.2 Checks the gateway makes
+
+- Discovery providers (`issuer`): the metadata must name the issuer that is configured, exactly.
+  If it advertises `authorization_response_iss_parameter_supported`, the callback must carry `iss`
+  (RFC 9207), and the gateway checks it.
+- A callback without a valid state, or for another user or browser session, is refused before any
+  request to the provider.
+- An ID token, when the provider sends one, is checked for issuer, audience, expiry and nonce. A
+  provider without `openid` needs `userinfoEndpoint` (explicit endpoints) or userinfo in its metadata,
+  so the gateway can learn the account's subject.
+
+### 10.3 What happens when the provider revokes access
+
+- The provider rejects the refresh token (`invalid_grant`): the account becomes
+  `reauthorization_required` and the user is asked to connect it again on the account page.
+- The provider is unreachable or answers with a server error: nothing changes and the next call tries
+  again.
+- The user signs out of the gateway (back-channel logout): the accounts are suspended, not removed, and
+  no token is used until the user signs in again.
+
+Revocation at the provider is best effort on disconnect; the gateway deletes its copy first.

@@ -115,7 +115,7 @@ test('processLogoutToken revokes sessions and drops group lookups once; a replay
     forgetSubject: (sub) => { forgotten.push(sub); return 1; },
   };
   const token = signJwt(key, logoutClaims({ sub: 'user-9' }));
-  assert.deepEqual(await processLogoutToken({ ...deps, token }), { sub: 'user-9', revoked: 2 });
+  assert.deepEqual(await processLogoutToken({ ...deps, token }), { sub: 'user-9', revoked: 2, suspended: 0 });
   assert.deepEqual(revoked, ['user-9']);
   assert.deepEqual(forgotten, ['user-9']);
 

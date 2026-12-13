@@ -64,7 +64,8 @@ export async function verifyLogoutToken(token, { issuer, audience, getKeys, now 
 
 /**
  * Verifies a logout token and applies it: the `jti` is recorded once (a second use is refused), the
- * subject's browser sessions are revoked, and its cached group lookups are dropped.
+ * subject's browser sessions are revoked, its connected accounts are suspended (not deleted; a later
+ * browser sign-in reactivates them), and its cached group lookups are dropped.
  *
  * @param {{
  *   token: unknown,
@@ -75,16 +76,18 @@ export async function verifyLogoutToken(token, { issuer, audience, getKeys, now 
  *   jtis: { remember(jti: string, expiresAt: number): Promise<boolean> },
  *   revokeSessions: (sub: string) => Promise<number>,
  *   forgetSubject: (sub: string) => number,
+ *   suspendAccounts?: (sub: string) => Promise<number>,
  * }} deps
- * @returns {Promise<{ sub: string, revoked: number }>}
+ * @returns {Promise<{ sub: string, revoked: number, suspended: number }>}
  */
-export async function processLogoutToken({ token, jtis, revokeSessions, forgetSubject, ...verifyOptions }) {
+export async function processLogoutToken({ token, jtis, revokeSessions, forgetSubject, suspendAccounts, ...verifyOptions }) {
   const claims = await verifyLogoutToken(/** @type {string} */ (token), verifyOptions);
   const fresh = await jtis.remember(claims.jti, claims.expiresAt);
   if (!fresh) throw new AuthError('invalid_token', 'logout token already used');
   const revoked = await revokeSessions(claims.sub);
+  const suspended = suspendAccounts ? await suspendAccounts(claims.sub) : 0;
   forgetSubject(claims.sub);
-  return { sub: claims.sub, revoked };
+  return { sub: claims.sub, revoked, suspended };
 }
 
 /** An in-memory `jti` store with the same shape as the database one. For tests and single-use checks. */

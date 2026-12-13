@@ -74,7 +74,7 @@ export function createPgAuditStore(pool) {
           event.server ?? null,
           event.accountId ?? null,
           event.outcome,
-          Math.round(event.durationMs),
+          event.durationMs === null || event.durationMs === undefined ? null : Math.round(event.durationMs),
           event.errorClass ?? null,
         ],
       );
@@ -157,4 +157,174 @@ export function createJtiStore(pool) {
 /** A random session id: 32 bytes, base64url. */
 export function newSessionId() {
   return crypto.randomBytes(32).toString('base64url');
+}
+
+/**
+ * Connected accounts. Every function takes the executor first: the pool, or a client inside
+ * withTransaction. Token blobs are opaque here; encryption lives in src/accounts/.
+ * @typedef {{ id: string, user_sub: string, provider_id: string, account_label: string, provider_subject: string,
+ *   is_default: boolean, state: string, token_ciphertext: Buffer, token_kid: string, token_expires_at: Date | null,
+ *   scopes: string[], created_at: Date }} AccountRow
+ */
+export function createAccountStore() {
+  const COLUMNS = 'id, user_sub, provider_id, account_label, provider_subject, is_default, state, token_ciphertext, token_kid, token_expires_at, scopes, created_at';
+  return {
+    /** @param {any} q @param {string} id @param {string} sub @param {{ lock?: boolean }} [options] @returns {Promise<AccountRow | null>} */
+    async findOwned(q, id, sub, { lock = false } = {}) {
+      const { rows } = await q.query(
+        `SELECT ${COLUMNS} FROM connected_accounts WHERE id = $1 AND user_sub = $2${lock ? ' FOR UPDATE' : ''}`,
+        [id, sub],
+      );
+      return rows[0] ?? null;
+    },
+    /** @param {any} q @param {string} sub */
+    async listForUser(q, sub) {
+      const { rows } = await q.query(
+        `SELECT id, provider_id, account_label, state, is_default, created_at
+           FROM connected_accounts WHERE user_sub = $1 ORDER BY provider_id, created_at, id`,
+        [sub],
+      );
+      return rows;
+    },
+    /**
+     * Creates the account for (sub, provider, subject), or refreshes its label and scopes and makes it
+     * active again. The first account of a provider becomes the default. Tokens are written separately,
+     * once the id is known (the encryption AAD contains it).
+     * @param {any} q
+     * @param {{ userSub: string, providerId: string, subject: string, label: string, scopes: string[] }} account
+     * @returns {Promise<{ id: string, isDefault: boolean, inserted: boolean }>}
+     */
+    async upsert(q, { userSub, providerId, subject, label, scopes }) {
+      const { rows } = await q.query(
+        `INSERT INTO connected_accounts
+           (user_sub, provider_id, provider_subject, account_label, scopes, is_default, token_ciphertext, token_kid, state, updated_at)
+         VALUES ($1, $2, $3, $4, $5,
+                 NOT EXISTS (SELECT 1 FROM connected_accounts WHERE user_sub = $1 AND provider_id = $2),
+                 $6, '', 'active', now())
+         ON CONFLICT (user_sub, provider_id, provider_subject) DO UPDATE SET
+           account_label = EXCLUDED.account_label, scopes = EXCLUDED.scopes, state = 'active', updated_at = now()
+         RETURNING id, is_default, (xmax = 0) AS inserted`,
+        [userSub, providerId, subject, label, scopes, Buffer.alloc(0)],
+      );
+      return { id: rows[0].id, isDefault: rows[0].is_default, inserted: rows[0].inserted };
+    },
+    /** @param {any} q @param {string} id @param {{ ciphertext: Buffer, kid: string, expiresAt: Date | null, scopes?: string[] }} tokens */
+    async setTokens(q, id, { ciphertext, kid, expiresAt, scopes }) {
+      await q.query(
+        `UPDATE connected_accounts SET token_ciphertext = $2, token_kid = $3, token_expires_at = $4,
+                scopes = COALESCE($5, scopes), updated_at = now()
+          WHERE id = $1`,
+        [id, ciphertext, kid, expiresAt, scopes ?? null],
+      );
+    },
+    /** @param {any} q @param {string} id @param {string} state */
+    async setState(q, id, state) {
+      await q.query('UPDATE connected_accounts SET state = $2, updated_at = now() WHERE id = $1', [id, state]);
+    },
+    /** @param {any} q @param {string} sub @param {string} providerId */
+    async clearDefault(q, sub, providerId) {
+      await q.query('UPDATE connected_accounts SET is_default = false, updated_at = now() WHERE user_sub = $1 AND provider_id = $2 AND is_default', [sub, providerId]);
+    },
+    /** @param {any} q @param {string} id */
+    async setDefault(q, id) {
+      await q.query('UPDATE connected_accounts SET is_default = true, updated_at = now() WHERE id = $1', [id]);
+    },
+    /** Promotes the oldest remaining account of a provider when none is the default. */
+    async promoteOldest(q, sub, providerId) {
+      await q.query(
+        `UPDATE connected_accounts SET is_default = true, updated_at = now()
+          WHERE id = (SELECT id FROM connected_accounts WHERE user_sub = $1 AND provider_id = $2
+                       ORDER BY created_at, id LIMIT 1)
+            AND NOT EXISTS (SELECT 1 FROM connected_accounts WHERE user_sub = $1 AND provider_id = $2 AND is_default)`,
+        [sub, providerId],
+      );
+    },
+    /** @param {any} q @param {string} id */
+    async remove(q, id) {
+      await q.query('DELETE FROM connected_accounts WHERE id = $1', [id]);
+    },
+    /** Active accounts of a subject become suspended. Returns the affected rows. */
+    async suspendSubject(q, sub) {
+      const { rows } = await q.query(
+        `UPDATE connected_accounts SET state = 'suspended', updated_at = now()
+          WHERE user_sub = $1 AND state = 'active' RETURNING id, provider_id`,
+        [sub],
+      );
+      return rows;
+    },
+    /** Suspended accounts of a subject become active again. Returns the affected rows. */
+    async reactivateSubject(q, sub) {
+      const { rows } = await q.query(
+        `UPDATE connected_accounts SET state = 'active', updated_at = now()
+          WHERE user_sub = $1 AND state = 'suspended' RETURNING id, provider_id`,
+        [sub],
+      );
+      return rows;
+    },
+    /** Rows whose tokens are not under the active key, for rekeying. Lock them inside a transaction. */
+    async staleBatch(q, activeKid, limit) {
+      const { rows } = await q.query(
+        `SELECT id, user_sub, provider_id, token_ciphertext FROM connected_accounts
+          WHERE token_kid <> $1 ORDER BY id LIMIT $2 FOR UPDATE`,
+        [activeKid, limit],
+      );
+      return rows;
+    },
+    /** @param {any} q @param {string} id @param {Buffer} ciphertext @param {string} kid */
+    async replaceCiphertext(q, id, ciphertext, kid) {
+      await q.query('UPDATE connected_accounts SET token_ciphertext = $2, token_kid = $3, updated_at = now() WHERE id = $1', [id, ciphertext, kid]);
+    },
+  };
+}
+
+/** Pending connections (oauth_states). */
+export function createOAuthStateStore() {
+  return {
+    /**
+     * @param {any} q
+     * @param {{ state: string, userSub: string, sessionId: string, providerId: string, codeVerifier: Buffer | null, nonce: string | null, expiresAt: Date }} row
+     */
+    async insert(q, { state, userSub, sessionId, providerId, codeVerifier, nonce, expiresAt }) {
+      await q.query(
+        `INSERT INTO oauth_states (state, user_sub, browser_session_id, provider_id, code_verifier, nonce, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [state, userSub, sessionId, providerId, codeVerifier, nonce, expiresAt],
+      );
+    },
+    /**
+     * Marks a pending connection used, but only for the user, browser session and provider it was made
+     * for, and only once and before it expires. Returns the row, or null when any check fails. A failed
+     * check changes nothing.
+     * @param {any} q
+     * @param {{ state: string, userSub: string, sessionId: string, providerId: string }} key
+     * @returns {Promise<{ nonce: string | null, code_verifier: Buffer | null } | null>}
+     */
+    async consume(q, { state, userSub, sessionId, providerId }) {
+      // The verifier is cleared as the row is used: a spent state keeps nothing secret.
+      const { rows } = await q.query(
+        `WITH target AS (
+           SELECT state, nonce, code_verifier FROM oauth_states
+            WHERE state = $1 AND user_sub = $2 AND browser_session_id = $3 AND provider_id = $4
+              AND used_at IS NULL AND expires_at > now()
+            FOR UPDATE)
+         UPDATE oauth_states o SET used_at = now(), code_verifier = NULL
+           FROM target t WHERE o.state = t.state
+         RETURNING t.nonce, t.code_verifier`,
+        [state, userSub, sessionId, providerId],
+      );
+      return rows[0] ?? null;
+    },
+    /** Pending connections that still hold a code verifier, for rekeying. */
+    async pendingVerifiers(q) {
+      const { rows } = await q.query(
+        `SELECT state, user_sub, provider_id, code_verifier FROM oauth_states
+          WHERE code_verifier IS NOT NULL AND used_at IS NULL AND expires_at > now() FOR UPDATE`,
+      );
+      return rows;
+    },
+    /** @param {any} q @param {string} state @param {Buffer} codeVerifier */
+    async replaceVerifier(q, state, codeVerifier) {
+      await q.query('UPDATE oauth_states SET code_verifier = $2 WHERE state = $1', [state, codeVerifier]);
+    },
+  };
 }

@@ -20,4 +20,20 @@ export default {
       requireApproval: true,
     },
   ],
+  // Connected accounts: a gateway user connects their own account at a provider, and a server with
+  // auth mode "user" uses it (phase 9). Needs DATABASE_URL, the browser login and GATEWAY_TOKEN_KEYS.
+  // Empty means no connected accounts. README "Connected accounts" describes every field.
+  providers: [
+    // Discovery: endpoints come from the issuer's metadata (OIDC or RFC 8414).
+    {
+      id: 'example-idp',
+      title: 'Example identity provider',
+      issuer: 'https://idp.example.com',
+      clientId: 'toolhub-gateway-connect',
+      clientSecretEnv: 'EXAMPLE_IDP_CLIENT_SECRET',
+      scopes: ['openid', 'email', 'offline_access'],
+      resource: 'https://downstream.example.com/mcp',
+      usePkce: true,
+    },
+  ],
 };

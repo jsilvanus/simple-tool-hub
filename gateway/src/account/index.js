@@ -8,8 +8,9 @@ import { processLogoutToken } from '../auth/backchannel.js';
 import { createBrowserOidc, randomCodeVerifier, randomNonce, randomState } from '../auth/browser-oidc.js';
 import { cookie, derive, matchesDerived, parseCookies, sign, verify } from '../auth/session.js';
 import { newSessionId } from '../db/stores.js';
+import { AccountError } from '../accounts/errors.js';
 import { browserLoginConfig } from './config.js';
-import { PAGE_HEADERS, accountPage, messagePage, signedOutPage } from './pages.js';
+import { PAGE_HEADERS, accountPage, accountPageHeaders, messagePage, signedOutPage } from './pages.js';
 
 export const SESSION_COOKIE = 'gw_session';
 export const LOGIN_COOKIE = 'gw_login';
@@ -23,15 +24,19 @@ const LOGIN_TTL_SECONDS = 600;
  *   env: NodeJS.ProcessEnv,
  *   basePath: string,
  *   db: import('../db/index.js').Database | null,
- *   logger: { info: Function, warn: Function },
+ *   logger: { info: Function, warn: Function, error: Function },
  *   forgetSubject: (sub: string) => number,
+ *   connections?: ReturnType<typeof import('../accounts/service.js').createConnectedAccounts> | null,
  *   now?: () => number,
  * }} deps
  * @returns {import('express').Router | null}
  */
-export function createAccountRouter({ env, basePath, db, logger, forgetSubject, now = () => Date.now() }) {
+export function createAccountRouter({ env, basePath, db, logger, forgetSubject, connections = null, now = () => Date.now() }) {
   const config = browserLoginConfig(env, { basePath, hasDatabase: Boolean(db), logger });
-  if (!config || !db) return null;
+  if (!config || !db) {
+    if (connections) throw new Error('connected accounts need the browser login settings (SESSION_SECRET, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI)');
+    return null;
+  }
 
   const secret = config.sessionSecret;
   const cookieOpts = { path: basePath || '/', secure: config.secure };
@@ -61,17 +66,118 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     return { sid: payload.sid, sub: row.sub, email: row.email };
   }
 
+  /** @param {import('express').Response} res @param {number} status @param {{ title: string, text: string }} page */
+  const sendMessage = (res, status, { title, text }) => {
+    res.status(status).type('html').send(messagePage({ title, text, basePath }));
+  };
+
   r.get('/account', async (req, res) => {
     const session = await currentSession(req);
     if (!session) {
       res.type('html').send(signedOutPage({ basePath }));
       return;
     }
+    const providers = connections ? connections.providerList() : [];
+    const accounts = connections ? await connections.listForUser(session.sub) : [];
+    // The account page is the only page that submits to providers (the connect forms), so it alone
+    // lists their origins in form-action.
+    res.set(accountPageHeaders(connections ? await connections.formOrigins() : []));
     res.type('html').send(accountPage({
       basePath,
       email: session.email,
       csrf: derive(secret, 'csrf', session.sid),
+      providers,
+      accounts: accounts.map((a) => ({
+        id: a.id, providerId: a.providerId, label: a.label, state: a.state, isDefault: a.isDefault,
+      })),
     }));
+  });
+
+  // Connected accounts. Each POST needs a signed-in session and the page's CSRF token.
+  const form = express.urlencoded({ extended: false, limit: '4kb' });
+
+  r.post('/account/connect/:provider', form, async (req, res) => {
+    const session = await currentSession(req);
+    if (!session) return sendMessage(res, 401, { title: 'Sign in first', text: 'Sign in to the gateway, then try again.' });
+    if (!matchesDerived(secret, 'csrf', session.sid, req.body?.csrf)) {
+      return sendMessage(res, 403, { title: 'Request not accepted', text: 'Reload the account page and try again.' });
+    }
+    if (!connections || !connections.hasProvider(req.params.provider)) {
+      return sendMessage(res, 404, { title: 'Unknown service', text: 'That service cannot be connected.' });
+    }
+    try {
+      const { url } = await connections.beginConnect({ sub: session.sub, sessionId: session.sid, providerId: req.params.provider });
+      res.redirect(303, url);
+    } catch (err) {
+      if (err instanceof AccountError && err.code === 'provider_unavailable') {
+        return sendMessage(res, 503, { title: 'Service unavailable', text: 'The service cannot be reached right now. Try again later.' });
+      }
+      throw err;
+    }
+  });
+
+  r.get('/account/callback/:provider', async (req, res) => {
+    const session = await currentSession(req);
+    if (!session) return sendMessage(res, 401, { title: 'Sign in first', text: 'Sign in to the gateway, then try again.' });
+    const providerId = req.params.provider;
+    if (!connections || !connections.hasProvider(providerId)) {
+      return sendMessage(res, 404, { title: 'Unknown service', text: 'That service cannot be connected.' });
+    }
+    // The callback as the provider redirected to it: the registered redirect URI plus the query.
+    const currentUrl = new URL(connections.redirectUriFor(providerId));
+    currentUrl.search = new URL(req.originalUrl, 'http://placeholder').search;
+    try {
+      const { accountId, reconnected } = await connections.completeConnect({
+        sub: session.sub, sessionId: session.sid, providerId, currentUrl,
+      });
+      logger.info({ providerId, accountId, reconnected }, 'connected account saved');
+      res.redirect(`${basePath}/account`);
+    } catch (err) {
+      if (err instanceof AccountError) {
+        logger.warn({ providerId, errorClass: err.code }, 'connection not completed');
+        return sendMessage(res, 400, {
+          title: 'Connection not completed',
+          text: 'The connection could not be completed. Start it again from the account page.',
+        });
+      }
+      throw err;
+    }
+  });
+
+  r.post('/account/accounts/:id/default', form, async (req, res) => {
+    const session = await currentSession(req);
+    if (!session) return sendMessage(res, 401, { title: 'Sign in first', text: 'Sign in to the gateway, then try again.' });
+    if (!matchesDerived(secret, 'csrf', session.sid, req.body?.csrf)) {
+      return sendMessage(res, 403, { title: 'Request not accepted', text: 'Reload the account page and try again.' });
+    }
+    try {
+      if (!connections) throw new AccountError('not_found');
+      await connections.setDefault({ sub: session.sub, accountId: req.params.id });
+    } catch (err) {
+      if (err instanceof AccountError && err.code === 'not_found') {
+        return sendMessage(res, 404, { title: 'Not found', text: 'That account is not connected to your user.' });
+      }
+      throw err;
+    }
+    res.redirect(303, `${basePath}/account`);
+  });
+
+  r.post('/account/accounts/:id/disconnect', form, async (req, res) => {
+    const session = await currentSession(req);
+    if (!session) return sendMessage(res, 401, { title: 'Sign in first', text: 'Sign in to the gateway, then try again.' });
+    if (!matchesDerived(secret, 'csrf', session.sid, req.body?.csrf)) {
+      return sendMessage(res, 403, { title: 'Request not accepted', text: 'Reload the account page and try again.' });
+    }
+    try {
+      if (!connections) throw new AccountError('not_found');
+      await connections.disconnect({ sub: session.sub, accountId: req.params.id });
+    } catch (err) {
+      if (err instanceof AccountError && err.code === 'not_found') {
+        return sendMessage(res, 404, { title: 'Not found', text: 'That account is not connected to your user.' });
+      }
+      throw err;
+    }
+    res.redirect(303, `${basePath}/account`);
   });
 
   r.get('/auth/login', async (_req, res) => {
@@ -111,6 +217,8 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
     }
     const sid = newSessionId();
     await db.sessions.create({ sid, sub: claims.sub, expiresAt: new Date(now() + SESSION_TTL_SECONDS * 1000) });
+    // A successful sign-in lifts the suspension that a back-channel logout put on connected accounts.
+    if (connections) await connections.reactivateSubject(claims.sub);
     res.append('Set-Cookie', cookie(SESSION_COOKIE, sign({ purpose: 'session', sid }, secret, SESSION_TTL_SECONDS), { ...cookieOpts, maxAge: SESSION_TTL_SECONDS }));
     logger.info('browser sign-in');
     res.redirect(`${basePath}/account`);
@@ -133,7 +241,7 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
   r.post('/auth/backchannel-logout', express.urlencoded({ extended: false, limit: '16kb' }), async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      const { revoked } = await processLogoutToken({
+      const { revoked, suspended } = await processLogoutToken({
         token: req.body?.logout_token,
         issuer: config.issuer,
         audience: config.clientId,
@@ -142,8 +250,9 @@ export function createAccountRouter({ env, basePath, db, logger, forgetSubject, 
         jtis: db.jtis,
         revokeSessions: db.sessions.revokeSubject,
         forgetSubject,
+        suspendAccounts: connections ? (sub) => connections.suspendSubject(sub) : undefined,
       });
-      logger.info({ revoked }, 'back-channel logout applied');
+      logger.info({ revoked, suspended }, 'back-channel logout applied');
       res.status(200).end();
     } catch (err) {
       if (err instanceof AuthError && err.code === 'unavailable') {
