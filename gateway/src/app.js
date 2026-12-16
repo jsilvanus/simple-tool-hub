@@ -233,6 +233,12 @@ export function createApp({
     });
   }
 
+  if (gate) {
+    app.get('/.well-known/oauth-protected-resource/mcp', gate.metadataHandler);
+    if (basePath) {
+      app.get(`/.well-known/oauth-protected-resource${basePath}/mcp`, gate.metadataHandler);
+    }
+  }
   app.use(basePath || '/', r);
   app.use((err, req, res, _next) => {
     req.log?.error({ err }, 'request failed');

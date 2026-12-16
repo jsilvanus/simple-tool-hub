@@ -454,7 +454,8 @@ test('metadata is served under BASE_PATH and advertised there', async () => {
   const issuer = await startFakeIssuer();
   const h = await startGateway(issuer, { basePath: '/gw' });
   try {
-    assert.equal((await fetch(`${h.url}/.well-known/oauth-protected-resource/mcp`)).status, 404);
+    assert.equal((await fetch(`${h.url}/.well-known/oauth-protected-resource/mcp`)).status, 200);
+    assert.equal((await fetch(`${h.url}/.well-known/oauth-protected-resource/gw/mcp`)).status, 200);
     const r = await fetch(`${h.url}/gw/.well-known/oauth-protected-resource/mcp`);
     assert.equal(r.status, 200);
     assert.equal((await r.json()).resource, 'https://gateway.example.test/gw/mcp');
