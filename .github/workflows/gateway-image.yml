@@ -14,7 +14,7 @@ jobs:
   image:
     runs-on: ubuntu-latest
     env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/toolhub-gateway
+      IMAGE: ghcr.io/${{ github.repository_owner }}/simple-tool-hub-gateway
     steps:
       - uses: actions/checkout@v4
       - name: Log in to GHCR
@@ -36,6 +36,7 @@ jobs:
           file: gateway/Dockerfile
           push: true
           tags: |
+            ${{ steps.meta.outputs.image }}:latest
             ${{ steps.meta.outputs.image }}:main
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}
           labels: |
