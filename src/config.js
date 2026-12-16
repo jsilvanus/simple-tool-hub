@@ -91,19 +91,26 @@ export function validateConfig(raw, overrides = {}) {
 }
 
 /**
- * Load the config file named by TOOLHUB_CONFIG (default ./toolhub.config.js).
+ * Load the config file named by TOOLHUB_CONFIG (default ./toolhub.config.js),
+ * or fall back to an empty config when TOOLHUB_CONFIG is unset and the default file is absent.
  * @param {NodeJS.ProcessEnv} env
  */
 export async function loadConfig(env = process.env) {
   const file = path.resolve(env.TOOLHUB_CONFIG || 'toolhub.config.js');
-  const mod = await import(pathToFileURL(file).href);
+  let raw = {};
+  try {
+    const mod = await import(pathToFileURL(file).href);
+    raw = mod.default;
+  } catch (err) {
+    if (env.TOOLHUB_CONFIG || /** @type {any} */ (err)?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+  }
   const adminGroups = env.ADMIN_GROUPS
     ? env.ADMIN_GROUPS.split(',').map((s) => s.trim()).filter(Boolean)
     : undefined;
   const discoveryUrls = env.TUNNUS_DISCOVERY_URLS
     ? env.TUNNUS_DISCOVERY_URLS.split(',').map((s) => s.trim()).filter(Boolean)
     : undefined;
-  const cfg = validateConfig(mod.default, {
+  const cfg = validateConfig(raw, {
     basePath: env.BASE_PATH,
     adminGroups,
     stateFile: env.TOOLHUB_STATE_FILE,
