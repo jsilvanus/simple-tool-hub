@@ -128,6 +128,7 @@ export function createOAuthGate({ env, basePath, logger, options = {} }) {
     const params = [];
     if (error) params.push(`error="${error}"`);
     params.push(`resource_metadata="${resourceMetadataUrl}"`);
+    params.push('scope="mcp"');
     return `Bearer ${params.join(', ')}`;
   }
 
@@ -162,6 +163,7 @@ export function createOAuthGate({ env, basePath, logger, options = {} }) {
       resource,
       authorization_servers: [issuer],
       bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp'],
     });
   }
 

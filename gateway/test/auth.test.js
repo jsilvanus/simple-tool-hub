@@ -196,7 +196,7 @@ test('wrong audience is rejected with invalid_token', async () => {
     const token = signRs256(key, claims({ iss: issuer.url, aud: 'https://other.example.test/mcp' }));
     const r = await postMcp(h, token);
     assert.equal(r.status, 401);
-    assert.equal(r.headers.get('www-authenticate'), `Bearer error="invalid_token", resource_metadata="${METADATA_URL}"`);
+    assert.equal(r.headers.get('www-authenticate'), `Bearer error="invalid_token", resource_metadata="${METADATA_URL}", scope="mcp"`);
   } finally {
     await h.close();
     await issuer.close();
@@ -443,6 +443,7 @@ test('metadata document (RFC 9728) names the resource and the issuer', async () 
       resource: RESOURCE,
       authorization_servers: [issuer.url],
       bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp'],
     });
   } finally {
     await h.close();
@@ -462,7 +463,7 @@ test('metadata is served under BASE_PATH and advertised there', async () => {
 
     const unauth = await fetch(`${h.url}/gw/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: mcpBody });
     assert.equal(unauth.headers.get('www-authenticate'),
-      'Bearer resource_metadata="https://gateway.example.test/gw/.well-known/oauth-protected-resource/mcp"');
+      'Bearer resource_metadata="https://gateway.example.test/gw/.well-known/oauth-protected-resource/mcp", scope="mcp"');
   } finally {
     await h.close();
     await issuer.close();
@@ -475,7 +476,7 @@ test('a request without a token gets 401 with only resource_metadata in WWW-Auth
   try {
     const r = await postMcp(h);
     assert.equal(r.status, 401);
-    assert.equal(r.headers.get('www-authenticate'), `Bearer resource_metadata="${METADATA_URL}"`);
+    assert.equal(r.headers.get('www-authenticate'), `Bearer resource_metadata="${METADATA_URL}", scope="mcp"`);
   } finally {
     await h.close();
     await issuer.close();
@@ -492,7 +493,7 @@ test('a non-bearer Authorization header is rejected as invalid_token', async () 
       body: mcpBody,
     });
     assert.equal(r.status, 401);
-    assert.equal(r.headers.get('www-authenticate'), `Bearer error="invalid_token", resource_metadata="${METADATA_URL}"`);
+    assert.equal(r.headers.get('www-authenticate'), `Bearer error="invalid_token", resource_metadata="${METADATA_URL}", scope="mcp"`);
   } finally {
     await h.close();
     await issuer.close();
