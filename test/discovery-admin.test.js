@@ -49,6 +49,23 @@ test('environment filtering keeps services without an environment label', () => 
   assert.deepEqual(filterServicesByEnvironments(source, services).map((s) => s.id), ['legacy', 'stage']);
 });
 
+test('MCP endpoint in discovery metadata is mapped to an MCP tool', () => {
+  const source = { id: 't1', name: 'Tunnus', url: 'https://tunnus.example.org', enabled: true, createdAt: '' };
+  const mapped = mapDiscoveredServices(source, {
+    id: 'events',
+    name: 'Events',
+    type: 'events',
+    endpoint_url: 'https://events.example.org',
+    ui_url: 'https://events.example.org',
+    metadata: { mcp: { endpoint: '/mcp' } },
+  });
+  assert.equal(mapped.length, 2);
+  assert.equal(mapped[0].kind, 'app');
+  assert.equal(mapped[0].url, 'https://events.example.org');
+  assert.equal(mapped[1].kind, 'mcp');
+  assert.equal(mapped[1].url, 'https://events.example.org/mcp');
+});
+
 test('state store persists multiple discoveries and manual apps across reloads', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'toolhub-state-'));
   const file = path.join(dir, 'state.json');

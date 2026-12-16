@@ -38,6 +38,18 @@ function validHttpUrl(value) {
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
+function resolveHttpUrl(value, baseUrl) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (validHttpUrl(trimmed)) return trimmed;
+  if (!trimmed.startsWith('/') || !baseUrl) return null;
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build a single toolhub Tool item from a Tunnus service and resolved URL/kind.
  * @param {import('./state.js').DiscoverySource} source
@@ -99,7 +111,14 @@ function buildDiscoveredTool(source, svc, { kind, url, slugSuffix = '', titleSuf
  */
 export function mapDiscoveredServices(source, svc) {
   const uiUrl = validHttpUrl(svc?.ui_url) || validHttpUrl(svc?.endpoints?.ui) || validHttpUrl(svc?.endpoints?.ui_url);
-  const mcpUrl = validHttpUrl(svc?.mcp_url) || validHttpUrl(svc?.endpoints?.mcp) || validHttpUrl(svc?.endpoints?.mcp_url);
+  const meta = svc?.metadata && typeof svc.metadata === 'object' ? svc.metadata : {};
+  const metaMcp = meta?.mcp && typeof meta.mcp === 'object' ? meta.mcp : {};
+  const mcpDeclaration =
+    validHttpUrl(svc?.mcp_url) ||
+    validHttpUrl(svc?.endpoints?.mcp) ||
+    validHttpUrl(svc?.endpoints?.mcp_url) ||
+    resolveHttpUrl(metaMcp?.endpoint || metaMcp?.url || metaMcp?.mcp_url, validHttpUrl(svc?.endpoint_url) || validHttpUrl(svc?.url));
+  const mcpUrl = mcpDeclaration;
   const fallbackUrl =
     validHttpUrl(svc?.endpoint_url) ||
     validHttpUrl(svc?.url) ||
