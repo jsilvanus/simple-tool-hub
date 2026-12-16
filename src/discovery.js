@@ -167,7 +167,7 @@ export function filterServicesByEnvironments(source, services) {
   const allowed = new Set(source.environments.map((e) => e.toLowerCase()));
   return services.filter((svc) => {
     const env = String(svc?.environment ?? '').trim().toLowerCase();
-    return Boolean(env) && allowed.has(env);
+    return !env || allowed.has(env);
   });
 }
 

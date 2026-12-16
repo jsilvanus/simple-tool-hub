@@ -7,7 +7,12 @@ import http from 'node:http';
 import { validateConfig } from '../src/config.js';
 import { createApp } from '../src/app.js';
 import { createStateStore, parseEnvironments } from '../src/state.js';
-import { createDiscoveryManager, mapDiscoveredServices, resolveDiscoveryEndpoints } from '../src/discovery.js';
+import {
+  createDiscoveryManager,
+  filterServicesByEnvironments,
+  mapDiscoveredServices,
+  resolveDiscoveryEndpoints,
+} from '../src/discovery.js';
 import { sign } from '../src/auth/session.js';
 import { SESSION_COOKIE } from '../src/auth/index.js';
 
@@ -32,6 +37,16 @@ test('resolveDiscoveryEndpoints normalizes base and explicit discovery URLs', ()
   assert.deepEqual(resolveDiscoveryEndpoints('https://tunnus.example.org/id/api/v1/discovery'), [
     'https://tunnus.example.org/id/api/v1/discovery',
   ]);
+});
+
+test('environment filtering keeps services without an environment label', () => {
+  const source = { environments: ['staging'] };
+  const services = [
+    { id: 'legacy', name: 'Legacy', environment: null, endpoint_url: 'https://legacy.example.org' },
+    { id: 'stage', name: 'Stage', environment: 'staging', endpoint_url: 'https://stage.example.org' },
+    { id: 'prod', name: 'Prod', environment: 'production', endpoint_url: 'https://prod.example.org' },
+  ];
+  assert.deepEqual(filterServicesByEnvironments(source, services).map((s) => s.id), ['legacy', 'stage']);
 });
 
 test('state store persists multiple discoveries and manual apps across reloads', async () => {
