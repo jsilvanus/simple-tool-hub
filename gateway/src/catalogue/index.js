@@ -107,6 +107,37 @@ export function createCatalogue({
   }
 
   /**
+   * Register or update a server configuration (used for dynamically discovered servers).
+   * @param {import('../config.js').ServerConfig} server
+   */
+  function upsertServer(server) {
+    servers.set(server.id, server);
+    for (const pin of pins.values()) {
+      if (pin.serverId === server.id) {
+        primed.add(server.id);
+        break;
+      }
+    }
+  }
+
+  /**
+   * Remove a dynamically discovered server and all its capability records.
+   * @param {string} serverId
+   */
+  function removeServer(serverId) {
+    servers.delete(serverId);
+    primed.delete(serverId);
+    let removed = false;
+    for (const [id, record] of records) {
+      if (record.serverId === serverId) {
+        records.delete(id);
+        removed = true;
+      }
+    }
+    if (removed) changed();
+  }
+
+  /**
    * Loads pins from the pin store. Servers that already have pins count as primed, so a tool that
    * appears after a restart is pending rather than auto-approved by a "first discovery".
    */
@@ -350,6 +381,10 @@ export function createCatalogue({
     isServerAvailable: (serverId) => isAvailable(serverId),
     pendingApprovals,
     approve,
+    upsertServer,
+    removeServer,
+    /** @param {string} serverId */
+    getServer: (serverId) => servers.get(serverId) ?? null,
   };
 }
 

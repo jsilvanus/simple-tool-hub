@@ -25,7 +25,8 @@ export function directToolName(capability) {
  * @param {Readonly<import('../config.js').GatewayConfig>} config
  */
 export function hasDirectServers(config) {
-  return config.servers.some((server) => effectiveExposeTools(config, server) === 'direct');
+  return (config.exposeTools === 'direct' && (config.discoveries?.length ?? 0) > 0)
+    || config.servers.some((server) => effectiveExposeTools(config, server) === 'direct');
 }
 
 /**
@@ -36,16 +37,17 @@ export function hasDirectServers(config) {
  * @param {readonly T[]} capabilities
  * @param {{
  *   config: Readonly<import('../config.js').GatewayConfig>,
+ *   getServer?: (serverId: string) => import('../config.js').ServerConfig | null,
  *   onSkip?: (skip: { capability: string, name: string, reason: string }) => void,
  * }} options
  * @returns {{ name: string, capability: T }[]}
  */
-export function directTools(capabilities, { config, onSkip = () => {} }) {
+export function directTools(capabilities, { config, getServer, onSkip = () => {} }) {
   const servers = new Map(config.servers.map((server) => [server.id, server]));
   /** @type {Map<string, T>} */
   const taken = new Map();
   for (const capability of capabilities) {
-    const server = servers.get(capability.serverId);
+    const server = getServer?.(capability.serverId) ?? servers.get(capability.serverId);
     if (!server || effectiveExposeTools(config, server) !== 'direct') continue;
     const name = directToolName(capability);
     let reason = null;

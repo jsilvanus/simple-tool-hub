@@ -27,14 +27,18 @@ import { pathToFileURL } from 'node:url';
  *   clientId: string, clientSecretEnv: string, scopes: string[], resource: string[],
  *   accountLabelClaim: string | null, usePkce: boolean }} ProviderConfig
  *   (connected-account providers; `resource` is always a list, empty when none is set)
- * @typedef {{ servers: ServerConfig[], exposeTools: ExposeTools, providers: ProviderConfig[] }} GatewayConfig
+ * @typedef {{ name: string | null, url: string, environments: string[], groups: string[],
+ *   provider: string | null, trustUpdates: boolean, requireApproval: boolean }} DiscoveryConfig
+ * @typedef {{ servers: ServerConfig[], exposeTools: ExposeTools, providers: ProviderConfig[],
+ *   discoveries: DiscoveryConfig[] }} GatewayConfig
  */
 
 const ID_RE = /^[a-z0-9-]+$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
-const TOP_KEYS = ['servers', 'exposeTools', 'providers'];
+const TOP_KEYS = ['servers', 'exposeTools', 'providers', 'discoveries'];
+const DISCOVERY_KEYS = ['name', 'url', 'environments', 'groups', 'provider', 'trustUpdates', 'requireApproval'];
 const EXPOSE_MODES = Object.freeze(['generic', 'direct']);
 const SERVER_KEYS = [
   'id', 'title', 'description', 'enabled', 'transport', 'groups', 'auth', 'tools', 'policy', 'limits',
@@ -457,6 +461,29 @@ export function accountProviderOf(server, requiresAccount) {
 }
 
 /**
+ * @param {any} raw
+ * @param {number} index
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {DiscoveryConfig}
+ */
+function normalizeDiscovery(raw, index, env) {
+  const where = `discoveries[${index}]`;
+  requireObject(raw, where);
+  checkKeys(raw, DISCOVERY_KEYS, where);
+  const provider = optionalString(raw.provider, `${where}.provider`);
+  if (provider !== null && !ID_RE.test(provider)) fail(`${where}.provider must match ^[a-z0-9-]+$`);
+  return {
+    name: optionalString(raw.name, `${where}.name`),
+    url: checkUrl(raw.url, `${where}.url`, env),
+    environments: stringList(raw.environments, `${where}.environments`),
+    groups: stringList(raw.groups, `${where}.groups`),
+    provider,
+    trustUpdates: optionalBool(raw.trustUpdates, false, `${where}.trustUpdates`),
+    requireApproval: optionalBool(raw.requireApproval, true, `${where}.requireApproval`),
+  };
+}
+
+/**
  * Validate a raw config object, fill defaults and return a frozen normalized config.
  * Throws on the first problem found.
  * @param {any} raw
@@ -466,9 +493,10 @@ export function accountProviderOf(server, requiresAccount) {
 export function validateConfig(raw, { env = process.env } = {}) {
   requireObject(raw, 'config');
   checkKeys(raw, TOP_KEYS, 'config');
-  if (!Array.isArray(raw.servers)) fail('servers must be an array');
+  const rawServers = raw.servers === undefined && raw.discoveries !== undefined ? [] : raw.servers;
+  if (!Array.isArray(rawServers)) fail('servers must be an array');
   const ids = new Set();
-  const servers = raw.servers.map((server, i) => {
+  const servers = rawServers.map((server, i) => {
     const normalized = normalizeServer(server, i, env);
     if (ids.has(normalized.id)) fail(`duplicate server id "${normalized.id}"`);
     ids.add(normalized.id);
@@ -482,11 +510,20 @@ export function validateConfig(raw, { env = process.env } = {}) {
     providerIds.add(normalized.id);
     return normalized;
   });
+  if (raw.discoveries !== undefined && !Array.isArray(raw.discoveries)) fail('discoveries must be an array');
+  const discoveries = (raw.discoveries ?? []).map((discovery, i) => {
+    const normalized = normalizeDiscovery(discovery, i, env);
+    if (normalized.provider !== null && !providerIds.has(normalized.provider)) {
+      fail(`discoveries[${i}].provider names "${normalized.provider}", which is not a configured provider`);
+    }
+    return normalized;
+  });
   checkAccountSettings(servers, providerIds, providers.length > 0, env);
   return deepFreeze({
     servers,
     exposeTools: exposeMode(raw.exposeTools, 'exposeTools') ?? 'generic',
     providers,
+    discoveries,
   });
 }
 
@@ -502,13 +539,42 @@ export function effectiveExposeTools(config, server) {
 }
 
 /**
- * Load the config file named by GATEWAY_CONFIG and validate it.
+ * Parse TUNNUS_DISCOVERY_URLS and TUNNUS_DISCOVERY_ENVIRONMENTS from env into raw discovery entries.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{ url: string, environments?: string[] }[]}
+ */
+export function discoveriesFromEnv(env = process.env) {
+  const rawUrls = String(env.TUNNUS_DISCOVERY_URLS ?? '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  if (rawUrls.length === 0) return [];
+  const environments = String(env.TUNNUS_DISCOVERY_ENVIRONMENTS ?? '')
+    .split(',')
+    .map((e) => e.trim())
+    .filter(Boolean);
+  return rawUrls.map((url) => (environments.length > 0 ? { url, environments } : { url }));
+}
+
+/**
+ * Load the config file named by GATEWAY_CONFIG (or build from TUNNUS_DISCOVERY_URLS if GATEWAY_CONFIG
+ * is unset) and validate it, merging any TUNNUS_DISCOVERY_URLS entries.
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {Promise<Readonly<GatewayConfig>>}
  */
 export async function loadConfig(env = process.env) {
-  if (!env.GATEWAY_CONFIG) fail('GATEWAY_CONFIG must name a config file');
+  const envDiscoveries = discoveriesFromEnv(env);
+  if (!env.GATEWAY_CONFIG) {
+    if (envDiscoveries.length === 0) fail('GATEWAY_CONFIG must name a config file');
+    return validateConfig({ servers: [], discoveries: envDiscoveries }, { env });
+  }
   const file = path.resolve(env.GATEWAY_CONFIG);
   const mod = await import(pathToFileURL(file).href);
-  return validateConfig(mod.default, { env });
+  const raw = mod.default;
+  if (envDiscoveries.length === 0) return validateConfig(raw, { env });
+  requireObject(raw, 'config');
+  const existing = Array.isArray(raw.discoveries) ? raw.discoveries : [];
+  const existingUrls = new Set(existing.map((d) => (isObject(d) ? d.url : null)));
+  const merged = [...existing, ...envDiscoveries.filter((d) => !existingUrls.has(d.url))];
+  return validateConfig({ ...raw, discoveries: merged }, { env });
 }

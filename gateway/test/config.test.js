@@ -212,3 +212,79 @@ test('exposeTools is frozen with the rest of the config', () => {
   const cfg = validateConfig({ exposeTools: 'direct', servers: [] }, { env });
   assert.throws(() => { /** @type {any} */ (cfg).exposeTools = 'generic'; }, TypeError);
 });
+
+test('discoveries config validates, defaults servers to [], and freezes', () => {
+  const cfg = validateConfig({
+    discoveries: [{ url: 'https://tunnus.example.com' }],
+  }, { env });
+  assert.deepEqual(cfg.servers, []);
+  assert.equal(cfg.discoveries.length, 1);
+  assert.deepEqual(cfg.discoveries[0], {
+    name: null,
+    url: 'https://tunnus.example.com/',
+    environments: [],
+    groups: [],
+    provider: null,
+    trustUpdates: false,
+    requireApproval: true,
+  });
+  assert.ok(Object.isFrozen(cfg.discoveries));
+  assert.ok(Object.isFrozen(cfg.discoveries[0]));
+});
+
+test('discoveries config validates optional fields and rejects invalid entries', () => {
+  const cfg = validateConfig({
+    discoveries: [{
+      name: 'tunnus-main',
+      url: 'http://127.0.0.1:4000',
+      environments: ['staging', 'production'],
+      groups: ['staff'],
+      trustUpdates: true,
+      requireApproval: false,
+    }],
+  }, { env: insecure });
+  assert.equal(cfg.discoveries[0].name, 'tunnus-main');
+  assert.deepEqual(cfg.discoveries[0].environments, ['staging', 'production']);
+  assert.deepEqual(cfg.discoveries[0].groups, ['staff']);
+  assert.equal(cfg.discoveries[0].trustUpdates, true);
+  assert.equal(cfg.discoveries[0].requireApproval, false);
+
+  rejects({ discoveries: 'bad' }, /discoveries must be an array/);
+  rejects({ discoveries: [{ url: 'https://t.example.com', extra: 1 }] }, /unknown key "extra"/);
+  rejects({ discoveries: [{ url: 'http://tunnus.example.com' }] }, /must use https/);
+  rejects({ discoveries: [{ url: 'https://t.example.com', provider: 'missing' }] }, /not a configured provider/);
+  rejects({ discoveries: [{ url: 'https://t.example.com', provider: 'Bad_Id' }] }, /must match/);
+});
+
+test('loadConfig supports TUNNUS_DISCOVERY_URLS and TUNNUS_DISCOVERY_ENVIRONMENTS without GATEWAY_CONFIG', async () => {
+  const cfg = await loadConfig({
+    TUNNUS_DISCOVERY_URLS: 'https://a.example.com, http://127.0.0.1:8080 ',
+    TUNNUS_DISCOVERY_ENVIRONMENTS: 'staging, production',
+    GATEWAY_ALLOW_INSECURE_DOWNSTREAM: 'true',
+  });
+  assert.deepEqual(cfg.servers, []);
+  assert.equal(cfg.discoveries.length, 2);
+  assert.equal(cfg.discoveries[0].url, 'https://a.example.com/');
+  assert.equal(cfg.discoveries[1].url, 'http://127.0.0.1:8080/');
+  assert.deepEqual(cfg.discoveries[0].environments, ['staging', 'production']);
+  assert.deepEqual(cfg.discoveries[1].environments, ['staging', 'production']);
+});
+
+test('loadConfig merges TUNNUS_DISCOVERY_URLS with GATEWAY_CONFIG discoveries', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-cfg-'));
+  const file = path.join(dir, 'gateway.config.mjs');
+  fs.writeFileSync(file, `export default { discoveries: [{ name: 'local', url: 'https://a.example.com/' }] };\n`);
+  try {
+    const cfg = await loadConfig({
+      GATEWAY_CONFIG: file,
+      TUNNUS_DISCOVERY_URLS: 'https://a.example.com/, https://b.example.com',
+      TUNNUS_DISCOVERY_ENVIRONMENTS: 'staging',
+    });
+    assert.equal(cfg.discoveries.length, 2);
+    assert.equal(cfg.discoveries[0].name, 'local');
+    assert.equal(cfg.discoveries[1].url, 'https://b.example.com/');
+    assert.deepEqual(cfg.discoveries[1].environments, ['staging']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

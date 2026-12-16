@@ -6,9 +6,12 @@
  */
 
 /** True if the user may see an item restricted to `groups` (undefined/empty = any signed-in user). */
-export function canAccess(groups, user, authMode) {
+export function canAccess(groups, user, authMode, groupSets) {
   if (authMode === 'none') return true;
   if (!user) return false;
+  if (Array.isArray(groupSets) && groupSets.length > 0) {
+    return groupSets.every((set) => !set || set.length === 0 || set.some((g) => user.groups.includes(g)));
+  }
   if (!groups || groups.length === 0) return true;
   return groups.some((g) => user.groups.includes(g));
 }
@@ -20,19 +23,37 @@ export function link(basePath, url) {
   return `${basePath}${rel}` || '/';
 }
 
+const DEFAULT_DYNAMIC_SECTIONS = {
+  apps: { id: 'apps', title: 'Applications', order: 100 },
+  mcps: { id: 'mcps', title: 'MCP Servers', order: 110 },
+};
+
 /**
  * Sections in order, each with the tools the user may see. Empty sections are dropped.
  * @param {HubConfig} config
  * @param {User|null} user
  * @param {'none'|'oidc'} authMode
  * @param {Array<{ slug: string, title: string, description?: string, section?: string, groups?: string[] }>} [guides]
+ * @param {Tool[]} [extraTools]
  */
-export function visibleSections(config, user, authMode, guides = []) {
-  const sections = [...config.sections].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+export function visibleSections(config, user, authMode, guides = [], extraTools = []) {
+  const allTools = [...config.tools, ...extraTools];
+  const sectionMap = new Map(config.sections.map((s) => [s.id, s]));
+
+  for (const t of allTools) {
+    if (!sectionMap.has(t.section)) {
+      sectionMap.set(
+        t.section,
+        DEFAULT_DYNAMIC_SECTIONS[t.section] || { id: t.section, title: t.section, order: 200 },
+      );
+    }
+  }
+
+  const sections = [...sectionMap.values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   return sections
     .map((section) => {
-      const tools = config.tools
-        .filter((t) => t.section === section.id && canAccess(t.groups, user, authMode))
+      const tools = allTools
+        .filter((t) => t.section === section.id && canAccess(t.groups, user, authMode, t.groupSets))
         .map((t) => ({
           ...t,
           href: link(config.basePath, t.url),

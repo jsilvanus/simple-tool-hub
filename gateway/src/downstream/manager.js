@@ -172,12 +172,14 @@ export function createDownstreamManager({
   listChangedDebounceMs = DEFAULT_LIST_CHANGED_DEBOUNCE_MS,
 }) {
   const refreshIntervalMs = parseRefreshInterval(env.GATEWAY_REFRESH_INTERVAL_MS);
+  const staticServerIds = new Set(config.servers.map((server) => server.id));
   const states = new Map();
   let started = false;
   let stopped = false;
 
-  for (const server of config.servers) {
-    states.set(server.id, {
+  /** @param {import('../config.js').ServerConfig} server */
+  function createServerState(server) {
+    return {
       server,
       auth: createAuthProvider(server.auth, { env, fetch: fetchImpl, now, timeoutMs: server.limits.timeoutMs }),
       client: null,
@@ -200,7 +202,11 @@ export function createDownstreamManager({
       nextAttemptAt: null,
       inflight: null,
       timer: null,
-    });
+    };
+  }
+
+  for (const server of config.servers) {
+    states.set(server.id, createServerState(server));
   }
 
   function mustState(serverId) {
@@ -654,6 +660,53 @@ export function createDownstreamManager({
           await client.close().catch(() => {});
         }
       }
+    },
+
+    /**
+     * Synchronizes dynamically discovered servers without disturbing static `config.servers`.
+     * Static servers always take precedence on ID conflict.
+     * @param {readonly import('../config.js').ServerConfig[]} discoveredServers
+     */
+    async syncDiscoveredServers(discoveredServers) {
+      const nextById = new Map();
+      for (const server of discoveredServers) {
+        if (staticServerIds.has(server.id)) continue;
+        if (!nextById.has(server.id)) nextById.set(server.id, server);
+      }
+      for (const [id, state] of [...states.entries()]) {
+        if (!staticServerIds.has(id) && !nextById.has(id)) {
+          clearTimeout(state.timer);
+          state.timer = null;
+          states.delete(id);
+          await closeClient(state);
+        }
+      }
+      const pending = [];
+      for (const [id, server] of nextById) {
+        const existing = states.get(id);
+        if (!existing) {
+          const state = createServerState(server);
+          states.set(id, state);
+          if (started && !stopped && server.enabled) pending.push(discoverState(state));
+        } else if (JSON.stringify(existing.server) !== JSON.stringify(server)) {
+          const urlOrAuthChanged = existing.server.transport.url !== server.transport.url
+            || JSON.stringify(existing.server.auth) !== JSON.stringify(server.auth);
+          existing.server = server;
+          existing.auth = createAuthProvider(server.auth, { env, fetch: fetchImpl, now, timeoutMs: server.limits.timeoutMs });
+          if (!server.enabled) {
+            clearTimeout(existing.timer);
+            existing.timer = null;
+            existing.available = false;
+            existing.lastError = 'server is disabled';
+            await closeClient(existing);
+          } else if (urlOrAuthChanged) {
+            existing.verdict = null;
+            await closeClient(existing);
+            if (started && !stopped) pending.push(discoverState(existing));
+          }
+        }
+      }
+      await Promise.all(pending);
     },
   };
 }

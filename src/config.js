@@ -4,14 +4,20 @@ import path from 'node:path';
 /**
  * @typedef {{ id: string, title: string, description?: string, order?: number }} Section
  * @typedef {{ slug: string, title: string, description?: string, icon?: string, url: string,
- *   section: string, groups?: string[], newTab?: boolean, guide?: string, manifestUrl?: string, module?: string }} Tool
+ *   section: string, groups?: string[], groupSets?: string[][], newTab?: boolean, guide?: string,
+ *   manifestUrl?: string, module?: string, kind?: 'app' | 'mcp', sourceType?: string,
+ *   discoveryId?: string, discoveryName?: string, venue?: string, environment?: string,
+ *   capabilities?: string[], authType?: string }} Tool
+ * @typedef {{ id?: string, name?: string, url: string, enabled?: boolean, section?: string, mcpSection?: string, groups?: string[] }} DiscoveryConfig
  * @typedef {{ name: string, logo?: string, lang: string, labels: Record<string,string>, basePath: string,
- *   sections: Section[], tools: Tool[], guidesDir?: string, configDir?: string }} HubConfig
+ *   sections: Section[], tools: Tool[], guidesDir?: string, configDir?: string,
+ *   adminGroups: string[], stateFile?: string, discoveries: DiscoveryConfig[] }} HubConfig
  */
 
 export const DEFAULT_LABELS = {
   signIn: 'Sign in',
   signOut: 'Sign out',
+  admin: 'Admin',
   guide: 'Guide',
   guides: 'Guides',
   noTools: 'No tools are available to you yet.',
@@ -35,7 +41,7 @@ function fail(msg) {
 /**
  * Validate a raw config object and fill defaults.
  * @param {any} raw
- * @param {{ basePath?: string }} [overrides]
+ * @param {{ basePath?: string, adminGroups?: string[], stateFile?: string, discoveryUrls?: string[] }} [overrides]
  * @returns {HubConfig}
  */
 export function validateConfig(raw, overrides = {}) {
@@ -58,6 +64,17 @@ export function validateConfig(raw, overrides = {}) {
     if (!sectionIds.has(t.section)) fail(`tool "${t.slug}" uses unknown section "${t.section}"`);
     if (t.groups !== undefined && !Array.isArray(t.groups)) fail(`tool "${t.slug}" groups must be an array`);
   });
+
+  const adminGroups = overrides.adminGroups?.length
+    ? overrides.adminGroups
+    : Array.isArray(raw.adminGroups) && raw.adminGroups.length
+      ? raw.adminGroups.map(String)
+      : ['admins'];
+
+  const rawDiscoveries = Array.isArray(raw.discoveries) ? raw.discoveries : [];
+  const envDiscoveries = (overrides.discoveryUrls ?? []).map((url) => ({ url }));
+  const discoveries = [...rawDiscoveries, ...envDiscoveries].filter((d) => d && typeof d.url === 'string' && d.url.trim());
+
   return {
     name: raw.name || 'Tools',
     logo: raw.logo,
@@ -67,6 +84,9 @@ export function validateConfig(raw, overrides = {}) {
     sections: sections.map((s, i) => ({ order: i, ...s })),
     tools: tools.map((t) => ({ ...t, url: t.url || `/${t.slug}/` })),
     guidesDir: raw.guidesDir,
+    adminGroups,
+    stateFile: overrides.stateFile ?? raw.stateFile,
+    discoveries,
   };
 }
 
@@ -77,8 +97,20 @@ export function validateConfig(raw, overrides = {}) {
 export async function loadConfig(env = process.env) {
   const file = path.resolve(env.TOOLHUB_CONFIG || 'toolhub.config.js');
   const mod = await import(pathToFileURL(file).href);
-  const cfg = validateConfig(mod.default, { basePath: env.BASE_PATH });
+  const adminGroups = env.ADMIN_GROUPS
+    ? env.ADMIN_GROUPS.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+  const discoveryUrls = env.TUNNUS_DISCOVERY_URLS
+    ? env.TUNNUS_DISCOVERY_URLS.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+  const cfg = validateConfig(mod.default, {
+    basePath: env.BASE_PATH,
+    adminGroups,
+    stateFile: env.TOOLHUB_STATE_FILE,
+    discoveryUrls,
+  });
   if (cfg.guidesDir) cfg.guidesDir = path.resolve(path.dirname(file), cfg.guidesDir);
   cfg.configDir = path.dirname(file);
+  if (!cfg.stateFile) cfg.stateFile = path.join(cfg.configDir, 'data', 'toolhub-state.json');
   return cfg;
 }

@@ -121,7 +121,11 @@ export function passThroughSchema(jsonSchema) {
  */
 export function registerDirectTools(server, { catalogue, invoker, config, user, accounts = null, accountRows = [], onSkip }) {
   if (!hasDirectServers(config)) return 0;
-  const entries = directTools(catalogue.visibleCapabilities(user, { accounts: accountRows }), { config, onSkip });
+  const entries = directTools(catalogue.visibleCapabilities(user, { accounts: accountRows }), {
+    config,
+    getServer: (id) => catalogue.getServer?.(id) ?? null,
+    onSkip,
+  });
   for (const { name, capability } of entries) {
     server.registerTool(name, {
       title: capability.title,

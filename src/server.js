@@ -5,6 +5,8 @@ import { createOidcClient } from './auth/oidc.js';
 import { storageFromEnv } from './storage/index.js';
 import { loadModules } from './modules.js';
 import { refreshManifests } from './manifests.js';
+import { createStateStore } from './state.js';
+import { createDiscoveryManager } from './discovery.js';
 
 const env = process.env;
 const logger = pino({ level: env.LOG_LEVEL || 'info' });
@@ -13,7 +15,7 @@ const logger = pino({ level: env.LOG_LEVEL || 'info' });
 /** @returns {import('./auth/index.js').AuthOptions} */
 export function authFromEnv(e = env) {
   /** @type {'none'|'oidc'} */
-  const mode = e.AUTH_MODE === 'oidc' ? 'oidc' : 'none';
+  const mode = e.AUTH_MODE === 'oidc' || e.AUTH_MODE === 'tunnus' ? 'oidc' : 'none';
   if (mode === 'none') return { mode, secret: '', groupsClaim: 'groups', secure: false };
   for (const k of ['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_REDIRECT_URI', 'SESSION_SECRET']) {
     if (!e[k]) throw new Error(`AUTH_MODE=oidc requires ${k}`);
@@ -38,15 +40,21 @@ export function authFromEnv(e = env) {
 
 async function main() {
   const config = await loadConfig(env);
+  const store = await createStateStore(config.stateFile || null, { initialDiscoveries: config.discoveries });
+  const discovery = createDiscoveryManager(store, { logger });
   const app = await createApp(config, {
     auth: authFromEnv(),
     storage: storageFromEnv(),
     modules: await loadModules(config),
     logger,
     metricsToken: env.METRICS_BEARER_TOKEN,
+    store,
+    discovery,
   });
-  await refreshManifests(config, logger);
+  await Promise.all([refreshManifests(config, logger), discovery.syncAll()]);
   setInterval(() => refreshManifests(config, logger), 10 * 60 * 1000).unref();
+  const discoveryIntervalMs = Math.max(10_000, Number(env.DISCOVERY_REFRESH_MS || 5 * 60 * 1000));
+  setInterval(() => discovery.syncAll(), discoveryIntervalMs).unref();
   const port = Number(env.PORT || 3000);
   app.listen(port, () => logger.info({ port, basePath: config.basePath }, 'toolhub listening'));
 }

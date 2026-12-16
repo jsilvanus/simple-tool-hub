@@ -402,7 +402,8 @@ export function createInvoker({
     if (!catalogue.isServerAvailable(server)) {
       return { outcome: /** @type {const} */ ('denied'), server: null, result: notFound() };
     }
-    const provider = accountProviderOf(serversById.get(server), capability.requiresAccount);
+    const serverConfig = catalogue.getServer?.(server) ?? serversById.get(server);
+    const provider = accountProviderOf(serverConfig ?? { auth: { mode: 'none' } }, capability.requiresAccount);
     const isProvider = capability.source === 'provider';
 
     const entry = validators.get(capability.schemaHash, capability.inputSchema);
@@ -424,7 +425,7 @@ export function createInvoker({
       };
     }
 
-    const limits = limitsByServer.get(server);
+    const limits = serverConfig?.limits ?? limitsByServer.get(server);
     const timeoutMs = limits?.timeoutMs ?? 30000;
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
