@@ -56,7 +56,6 @@ test('MCP endpoint in discovery metadata is mapped to an MCP tool', () => {
     name: 'Events',
     type: 'events',
     endpoint_url: 'https://events.example.org',
-    ui_url: 'https://events.example.org',
     metadata: { mcp: { endpoint: '/mcp' } },
   });
   assert.equal(mapped.length, 2);

@@ -147,6 +147,18 @@ export function mapDiscoveredServices(source, svc) {
     return [buildDiscoveredTool(source, svc, { kind: classifyServiceKind(svc), url: uiUrl })];
   }
   if (mcpUrl) {
+    if (fallbackUrl) {
+      return [
+        buildDiscoveredTool(source, svc, { kind: classifyServiceKind(svc), url: fallbackUrl }),
+        buildDiscoveredTool(source, svc, {
+          kind: 'mcp',
+          url: mcpUrl,
+          slugSuffix: '-mcp',
+          titleSuffix: ' (MCP)',
+          sectionOverride: source.mcpSection || 'mcps',
+        }),
+      ];
+    }
     return [buildDiscoveredTool(source, svc, { kind: 'mcp', url: mcpUrl })];
   }
   if (fallbackUrl) {
