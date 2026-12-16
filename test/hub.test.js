@@ -54,6 +54,33 @@ test('landing page renders cards as links and honours base path', async () => {
   }
 });
 
+test('landing page offers three views and puts gateway first in MCP section', async () => {
+  const raw = {
+    ...baseRaw,
+    sections: [
+      ...baseRaw.sections,
+      { id: 'mcps', title: 'MCP Servers', order: 110 },
+    ],
+    tools: [
+      ...baseRaw.tools,
+      { slug: 'events-mcp', title: 'SiEvE MCP', url: 'https://example.org/mcp', kind: 'mcp', section: 'mcps' },
+    ],
+  };
+  const h = await start(raw, {}, { basePath: '/hub' });
+  try {
+    const html = await (await fetch(`${h.url}/hub/`)).text();
+    assert.match(html, /data-view="cards"/);
+    assert.match(html, /data-view="compact"/);
+    assert.match(html, /data-view="list"/);
+    assert.match(html, /Tool Hub MCP Gateway/);
+    assert.ok(html.indexOf('Tool Hub MCP Gateway') < html.indexOf('SiEvE MCP'));
+    assert.match(html, /class="card-link mcp-copy"[^>]*data-mcp-url="\/hub\/mcp"/);
+    assert.doesNotMatch(html, /data-mcp-url="https:\/\/example\.org\/mcp"/);
+  } finally {
+    await h.close();
+  }
+});
+
 test('metrics is gated by bearer token', async () => {
   const h = await start(baseRaw, { metricsToken: 'secret-token' });
   try {
