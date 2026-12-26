@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { loadModules } from '../src/modules.js';
 import { refreshManifests } from '../src/manifests.js';
 import { validateConfig } from '../src/config.js';
@@ -12,7 +13,7 @@ const raw = {
 
 test('module is mounted under the base path', async () => {
   const config = validateConfig(raw, { basePath: '/hub' });
-  config.configDir = new URL('../test/', import.meta.url).pathname;
+  config.configDir = fileURLToPath(new URL('../test/', import.meta.url));
   const modules = await loadModules(config);
   const h = await start(raw, { modules }, { basePath: '/hub' });
   try {

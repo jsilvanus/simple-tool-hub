@@ -86,6 +86,18 @@ test('discovers MCPs from mcp_url, endpoints.mcp, and type===mcp, filters enviro
         endpoint_url: 'https://three.example.test/mcp',
       },
       {
+        id: 'svc-shared',
+        name: 'Shared Service',
+        environment: null,
+        mcp_url: 'https://shared.example.test/mcp',
+      },
+      {
+        id: 'svc-self',
+        name: 'Gateway Self',
+        environment: 'staging',
+        mcp_url: 'https://gw.example.test/toolhub/mcp/',
+      },
+      {
         id: 'svc-prod',
         name: 'Prod Only',
         environment: 'production',
@@ -131,15 +143,15 @@ test('discovers MCPs from mcp_url, endpoints.mcp, and type===mcp, filters enviro
     let synced = [];
     const sync = createDiscoverySync({
       discoveries: config.discoveries,
-      env: ENV,
+      env: { ...ENV, GATEWAY_RESOURCE_URL: 'https://gw.example.test/toolhub/mcp' },
       onSync: (servers) => {
         synced = servers;
       },
     });
 
     await sync.syncOnce();
-    assert.equal(synced.length, 3);
-    assert.deepEqual(synced.map((s) => s.id), ['disc-main-svc-one', 'disc-main-svc-two', 'disc-main-svc-three']);
+    assert.equal(synced.length, 4);
+    assert.deepEqual(synced.map((s) => s.id), ['disc-main-svc-one', 'disc-main-svc-two', 'disc-main-svc-three', 'disc-main-svc-shared']);
     assert.equal(synced[0].transport.url, 'https://one.example.test/mcp');
     assert.deepEqual(synced[0].groups, ['ops', 'staff']);
     assert.deepEqual(synced[0].auth, { mode: 'user', provider: 'tunnus' });
@@ -149,16 +161,17 @@ test('discovers MCPs from mcp_url, endpoints.mcp, and type===mcp, filters enviro
     assert.equal(synced[1].transport.url, 'https://two.example.test/mcp');
     assert.deepEqual(synced[1].auth, { mode: 'none' });
     assert.equal(synced[2].transport.url, 'https://three.example.test/mcp');
+    assert.equal(synced[3].transport.url, 'https://shared.example.test/mcp');
 
     // ETag 304 keeps last-known services
     await sync.syncOnce();
     assert.equal(fake.state.requests.at(-1)?.ifNoneMatch, '"v1"');
-    assert.equal(synced.length, 3);
+    assert.equal(synced.length, 4);
 
     // Transient 500 keeps last-known services
     fake.state.statusOverride = 500;
     await sync.syncOnce();
-    assert.equal(synced.length, 3);
+    assert.equal(synced.length, 4);
 
     await sync.stop();
   } finally {

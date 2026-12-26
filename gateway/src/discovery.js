@@ -60,6 +60,16 @@ function validMcpUrl(value, env) {
   return null;
 }
 
+function normalizeUrlKey(value) {
+  try {
+    const u = new URL(value);
+    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+    return `${u.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Map a single Tunnus discovery service entry to a gateway ServerConfig, or null if filtered/non-MCP/invalid.
  * @param {any} svc
@@ -72,7 +82,9 @@ function validMcpUrl(value, env) {
 export function mapDiscoveredService(svc, discovery, index, env, logger) {
   if (!svc || typeof svc !== 'object') return null;
   if (discovery.environments.length > 0) {
-    if (typeof svc.environment !== 'string' || !discovery.environments.includes(svc.environment)) {
+    const allowed = discovery.environments.map((e) => e.trim().toLowerCase());
+    const svcEnv = typeof svc.environment === 'string' ? svc.environment.trim().toLowerCase() : '';
+    if (svcEnv !== '' && !allowed.includes(svcEnv)) {
       return null;
     }
   }
@@ -82,6 +94,13 @@ export function mapDiscoveredService(svc, discovery, index, env, logger) {
   if (!url) {
     logger.warn({ discoveryUrl: discovery.url, service: svc.id ?? svc.name ?? null }, 'discovered MCP service has disallowed or invalid URL; skipping');
     return null;
+  }
+  if (env.GATEWAY_RESOURCE_URL) {
+    const selfKey = normalizeUrlKey(env.GATEWAY_RESOURCE_URL);
+    const svcKey = normalizeUrlKey(url);
+    if (selfKey && svcKey && selfKey === svcKey) {
+      return null;
+    }
   }
 
   const discoverySlug = sanitizeId(discovery.name || new URL(discovery.url).hostname, `d${index}`);
