@@ -200,6 +200,7 @@ test('static config.servers takes precedence on ID conflict', async () => {
     const sync = createDiscoverySync({
       discoveries: config.discoveries,
       staticServerIds: new Set(config.servers.map((s) => s.id)),
+      staticTransportUrls: config.servers.map((s) => s.transport.url),
       env: ENV,
       onSync: (servers) => {
         synced = servers;

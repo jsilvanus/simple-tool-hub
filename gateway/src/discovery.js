@@ -60,7 +60,7 @@ function validMcpUrl(value, env) {
   return null;
 }
 
-function normalizeUrlKey(value) {
+export function normalizeUrlKey(value) {
   try {
     const u = new URL(value);
     const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
@@ -212,6 +212,7 @@ async function pollOne(state, { fetch: fetchImpl, timeoutMs, logger }) {
  * @param {{
  *   discoveries: readonly import('./config.js').DiscoveryConfig[],
  *   staticServerIds?: ReadonlySet<string>,
+ *   staticTransportUrls?: Iterable<string>,
  *   env?: NodeJS.ProcessEnv,
  *   logger?: { info: Function, warn: Function, error: Function },
  *   fetch?: typeof fetch,
@@ -223,6 +224,7 @@ async function pollOne(state, { fetch: fetchImpl, timeoutMs, logger }) {
 export function createDiscoverySync({
   discoveries,
   staticServerIds = new Set(),
+  staticTransportUrls = [],
   env = process.env,
   logger = pino({ level: 'silent' }),
   fetch: fetchImpl = globalThis.fetch,
@@ -237,6 +239,9 @@ export function createDiscoverySync({
     resolvedUrl: null,
     lastServices: [],
   }));
+  // A discovered service at the same MCP URL as a static server is that server again: skip it, so a static
+  // override does not produce a duplicate (compared with the same normalisation as the self-exclusion).
+  const staticUrlKeys = new Set([...staticTransportUrls].map(normalizeUrlKey).filter((key) => key !== null));
   let stopped = false;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let timer = null;
@@ -252,6 +257,11 @@ export function createDiscoverySync({
       for (const svc of results[i]) {
         const mapped = mapDiscoveredService(svc, discovery, i, env, logger);
         if (!mapped) continue;
+        const transportKey = normalizeUrlKey(mapped.transport.url);
+        if (transportKey !== null && staticUrlKeys.has(transportKey)) {
+          logger.info({ serverId: mapped.id }, 'discovered server has the URL of a static server; static config takes precedence');
+          continue;
+        }
         if (staticServerIds.has(mapped.id)) {
           logger.warn({ serverId: mapped.id }, 'discovered server id conflicts with static config; static config takes precedence');
           continue;

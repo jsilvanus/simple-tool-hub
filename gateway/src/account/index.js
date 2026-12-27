@@ -23,6 +23,7 @@ const LOGIN_TTL_SECONDS = 600;
  * @param {{
  *   env: NodeJS.ProcessEnv,
  *   basePath: string,
+ *   accountPath?: string,
  *   db: import('../db/index.js').Database | null,
  *   logger: { info: Function, warn: Function, error: Function },
  *   forgetSubject: (sub: string) => number,
@@ -32,7 +33,11 @@ const LOGIN_TTL_SECONDS = 600;
  * }} deps
  * @returns {import('express').Router | null}
  */
-export function createAccountRouter({ env, basePath, db, logger, forgetSubject, connections = null, handoff = null, now = () => Date.now() }) {
+export function createAccountRouter({ env, basePath: gatewayBasePath, accountPath = '', db, logger, forgetSubject, connections = null, handoff = null, now = () => Date.now() }) {
+  // Every browser-facing path lives under BASE_PATH + GATEWAY_ACCOUNT_PATH. The router itself is mounted there
+  // (src/app.js), so its own routes stay relative; `basePath` below is only used to build links, redirects,
+  // form actions, cookie paths and the redirect URI check.
+  const basePath = `${gatewayBasePath}${accountPath}`;
   const config = browserLoginConfig(env, { basePath, hasDatabase: Boolean(db), logger });
   if (!config || !db) {
     if (connections) throw new Error('connected accounts need the browser login settings (SESSION_SECRET, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI)');
