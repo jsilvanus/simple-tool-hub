@@ -22,6 +22,7 @@ export const TOOLS_LIST_CACHE_HINT = Object.freeze({
  *   handoff: ReturnType<typeof import('../accounts/handoff.js').createHandoff> | null,
  *   codec: { mint(payload: object, ctx?: any): Promise<string>, verify(state: string, ctx: any): Promise<unknown> } | null,
  *   legacyUrlElicitation: boolean,
+ *   userLists?: ReturnType<typeof import('../userlists.js').createUserToolLists> | null,
  * }} AccountTools
  */
 
@@ -65,6 +66,8 @@ export async function invokeFromContext(invoker, { user, capabilityId, args, acc
   if (answer === 'decline' || answer === 'cancel') {
     return toolError('account_required', 'the account was not connected');
   }
+  // The user's per-user lists must be current before the invoke engine checks permission.
+  await accounts?.userLists?.ensure(user);
   const done = await invoker.invoke({
     user,
     capabilityId,
@@ -162,11 +165,17 @@ export function registerCapabilityTools(server, { catalogue, invoker, accounts =
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args, ctx) => {
     const user = getUser(ctx);
+    await accounts?.userLists?.ensure(user);
     const items = catalogue.search(user, args, { accounts: await accountRowsOf(accounts, user) });
-    const text = items.length === 0
-      ? 'No matching capabilities.'
-      : items.map((item) => `${item.id} (${item.readiness}): ${item.title}. ${item.summary}`).join('\n');
-    return { content: [{ type: 'text', text }], structuredContent: { items } };
+    // Servers whose tool list the user cannot see yet: their names and that a connection is needed. No tool names.
+    const connectRequired = accounts?.userLists ? accounts.userLists.needsConnection(user) : [];
+    const lines = items.map((item) => `${item.id} (${item.readiness}): ${item.title}. ${item.summary}`);
+    for (const server of connectRequired) lines.push(`${server.id}: ${server.title} needs a connected account to list its tools.`);
+    const text = lines.length === 0 ? 'No matching capabilities.' : lines.join('\n');
+    return {
+      content: [{ type: 'text', text }],
+      structuredContent: connectRequired.length > 0 ? { items, connectRequired } : { items },
+    };
   });
 
   server.registerTool('describe_capability', {
@@ -179,6 +188,7 @@ export function registerCapabilityTools(server, { catalogue, invoker, accounts =
   }, async ({ id }, ctx) => {
     // Hidden and unknown ids get the same answer, so the caller cannot probe for hidden tools.
     const user = getUser(ctx);
+    await accounts?.userLists?.ensure(user);
     const capability = catalogue.describe(user, id, { accounts: await accountRowsOf(accounts, user) });
     if (!capability) return notFound();
     return {

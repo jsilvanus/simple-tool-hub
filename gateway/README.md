@@ -203,6 +203,7 @@ Each entry in `servers`:
 | `trustUpdates` | boolean | `false` | Accept changed downstream tool metadata without approval (the new hash is pinned). |
 | `requireApproval` | boolean | `true` | Tools that appear after the server's first discovery wait for administrator approval. |
 | `exposeTools` | string | inherits top level | `"generic"` or `"direct"`, overriding the gateway default for this server. |
+| `toolList` | string | `"shared"` | `"shared"` reads the server's tool list once, anonymously, for everyone. `"user"` is for a closed list (the service shows tools only to a signed-in user): the list is read with that user's own connected account (`auth.mode` must be `"user"`), cached for five minutes, dropped when the connection changes or goes away, and shown to that user only. A user without a connection sees the server's name and that it needs connecting, but no tool names. The server still decides on every call. |
 
 `auth` modes:
 

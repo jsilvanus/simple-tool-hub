@@ -29,7 +29,12 @@ async function main() {
   const catalogue = createCatalogue({
     config,
     logger,
-    isAvailable: (serverId) => Boolean(manager?.getTools(serverId)?.available),
+    // A per-user server has no shared discovery; it is reachable when enabled, and each user's list is read on demand.
+    isAvailable: (serverId) => {
+      const perUser = config.servers.find((s) => s.id === serverId && s.toolList === 'user');
+      if (perUser) return perUser.enabled;
+      return Boolean(manager?.getTools(serverId)?.available);
+    },
     pinStore: db?.pins,
   });
   // Pins are loaded before the first request or discovery, so approvals survive a restart.

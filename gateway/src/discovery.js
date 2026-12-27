@@ -135,6 +135,7 @@ export function mapDiscoveredService(svc, discovery, index, env, logger) {
     trustUpdates: discovery.trustUpdates,
     requireApproval: discovery.requireApproval,
     exposeTools: null,
+    toolList: 'shared',
   };
 }
 
