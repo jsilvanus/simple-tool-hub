@@ -106,6 +106,11 @@ does not need refresh tokens; a client that keeps its access token past one hour
 The `mcp` scope exists only when `MCP_OAUTH_ENABLED` or `MCP_ENABLED` is `true`. The gateway does
 not require it.
 
+The gateway advertises `openid groups mcp` in the `WWW-Authenticate` challenge (`scope`) and in
+`scopes_supported` of the protected resource metadata. Clients should request all three. Without
+`groups`, a token has no groups claim and no userinfo groups, so with `GATEWAY_GROUPS` set every
+user gets `403`.
+
 ## 5. The groups claim and the userinfo fallback
 
 Tunnus puts a `groups` claim in the access token when either:
