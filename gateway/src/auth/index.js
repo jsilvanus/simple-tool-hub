@@ -9,6 +9,11 @@ export { AuthError } from './errors.js';
 
 const MCP_PATH = '/mcp';
 const METADATA_PATH = '/.well-known/oauth-protected-resource/mcp';
+/**
+ * Scopes advertised to clients. `groups` must be requested so the access token carries a groups
+ * claim (or the userinfo fallback can return groups); without it GATEWAY_GROUPS users get 403.
+ */
+const ADVERTISED_SCOPES = ['openid', 'groups', 'mcp'];
 
 /**
  * Request context for MCP handlers. The MCP SDK forwards the `authInfo` given to the handler
@@ -128,7 +133,7 @@ export function createOAuthGate({ env, basePath, logger, options = {} }) {
     const params = [];
     if (error) params.push(`error="${error}"`);
     params.push(`resource_metadata="${resourceMetadataUrl}"`);
-    params.push('scope="mcp"');
+    params.push(`scope="${ADVERTISED_SCOPES.join(' ')}"`);
     return `Bearer ${params.join(', ')}`;
   }
 
@@ -163,7 +168,7 @@ export function createOAuthGate({ env, basePath, logger, options = {} }) {
       resource,
       authorization_servers: [issuer],
       bearer_methods_supported: ['header'],
-      scopes_supported: ['mcp'],
+      scopes_supported: ADVERTISED_SCOPES,
     });
   }
 
