@@ -77,6 +77,12 @@ export function createCatalogue({
   let writes = Promise.resolve();
   /** @type {Map<string, any>} */
   const records = new Map();
+  /**
+   * Per-user lists (toolList 'user'): sub -> serverId -> Map(capability id -> record). Never merged into
+   * `records`, so one user's list is seen by that user only.
+   * @type {Map<string, Map<string, Map<string, any>>>}
+   */
+  const userRecords = new Map();
   /** Servers that have completed at least one successful discovery. */
   const primed = new Set();
   /** Bumped on every change to the records or their approval state. */
@@ -196,6 +202,76 @@ export function createCatalogue({
     };
   }
 
+  /** The records one user may see in the shared list and in their own per-user lists. */
+  function allRecordsFor(user) {
+    return [...records.values(), ...userRecordsFor(user)];
+  }
+
+  /** @param {GatewayUser | null} user */
+  function userRecordsFor(user) {
+    if (!user) return [];
+    const byServer = userRecords.get(user.sub);
+    if (!byServer) return [];
+    const out = [];
+    for (const map of byServer.values()) out.push(...map.values());
+    return out;
+  }
+
+  /** @param {GatewayUser | null} user @param {string} capabilityId */
+  function recordFor(user, capabilityId) {
+    return records.get(capabilityId) ?? userRecordsFor(user).find((r) => r.id === capabilityId);
+  }
+
+  /**
+   * Replaces one user's list for one per-user server. The tools are sanitised like any other, but they are not
+   * pinned: the list belongs to the user's own connection and is read on demand (see src/userlists.js). Only the
+   * sub given here can see them. Logs carry counts and reasons, never tool names.
+   * @param {string} sub
+   * @param {string} serverId
+   * @param {readonly any[]} rawTools
+   */
+  function setUserTools(sub, serverId, rawTools) {
+    const server = servers.get(serverId);
+    if (!server || server.toolList !== 'user') {
+      logger.warn({ serverId }, 'catalogue ignored a per-user list for a server not in per-user mode');
+      return 0;
+    }
+    const discoveredAt = new Date(now()).toISOString();
+    const map = new Map();
+    for (const raw of rawTools) {
+      const result = sanitizeTool(serverId, raw);
+      if (!result.capability) {
+        logger.warn({ serverId, reason: result.reason }, 'per-user tool dropped');
+        continue;
+      }
+      if (map.has(result.capability.id)) {
+        logger.warn({ serverId, reason: 'duplicate name' }, 'per-user tool dropped');
+        continue;
+      }
+      map.set(result.capability.id, { ...result.capability, discoveredAt, status: 'approved' });
+    }
+    let byServer = userRecords.get(sub);
+    if (!byServer) {
+      byServer = new Map();
+      userRecords.set(sub, byServer);
+    }
+    byServer.set(serverId, map);
+    return map.size;
+  }
+
+  /** Forgets one user's list for one server (the connection went away or needs reconnecting). */
+  function dropUserServer(sub, serverId) {
+    const byServer = userRecords.get(sub);
+    if (!byServer) return;
+    byServer.delete(serverId);
+    if (byServer.size === 0) userRecords.delete(sub);
+  }
+
+  /** Forgets every per-user list of one user (disconnect, suspension, forgotten subject). */
+  function dropUser(sub) {
+    userRecords.delete(sub);
+  }
+
   /** @param {any} record */
   function isVisible(record, user) {
     return record.status === 'approved' && isVisibleTo(record, servers.get(record.serverId), user);
@@ -211,6 +287,11 @@ export function createCatalogue({
     const server = servers.get(serverId);
     if (!server) {
       logger.warn({ serverId }, 'catalogue ignored tools from an unknown server');
+      return;
+    }
+    if (server.toolList === 'user') {
+      // A closed list is never shared; it is only held per user (setUserTools).
+      logger.warn({ serverId }, 'catalogue ignored a shared list for a per-user server');
       return;
     }
     const firstDiscovery = !primed.has(serverId);
@@ -268,7 +349,7 @@ export function createCatalogue({
    * @returns {PublicCapability[]}
    */
   function visibleCapabilities(user, context = {}) {
-    return [...records.values()]
+    return allRecordsFor(user)
       .filter((record) => isVisible(record, user))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       .map((record) => toPublic(record, { user, accounts: context.accounts }));
@@ -280,7 +361,7 @@ export function createCatalogue({
    * @param {string} capabilityId
    */
   function canUse(user, capabilityId) {
-    const record = records.get(capabilityId);
+    const record = recordFor(user, capabilityId);
     return Boolean(record && isVisible(record, user));
   }
 
@@ -293,7 +374,7 @@ export function createCatalogue({
    * @returns {PublicCapability | null}
    */
   function describe(user, capabilityId, context = {}) {
-    const record = records.get(capabilityId);
+    const record = recordFor(user, capabilityId);
     return record && isVisible(record, user) ? toPublic(record, { user, accounts: context.accounts }) : null;
   }
 
@@ -374,6 +455,9 @@ export function createCatalogue({
       return () => listeners.delete(listener);
     },
     visibleCapabilities,
+    setUserTools,
+    dropUserServer,
+    dropUser,
     canUse,
     describe,
     search,

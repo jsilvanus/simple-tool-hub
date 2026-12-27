@@ -19,6 +19,7 @@ import { normalizeAccountPath } from './account/config.js';
 import { createCipher, parseKeyRing } from './accounts/crypto.js';
 import { createConnectedAccounts } from './accounts/service.js';
 import { createHandoff } from './accounts/handoff.js';
+import { createUserToolLists } from './userlists.js';
 import { hasDirectServers } from './catalogue/direct.js';
 
 const PKG = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
@@ -89,7 +90,11 @@ export function createApp({
   const catalogue = suppliedCatalogue ?? createCatalogue({
     config,
     logger,
-    isAvailable: (serverId) => Boolean(manager?.getTools(serverId)?.available),
+    isAvailable: (serverId) => {
+      const perUser = config.servers.find((s) => s.id === serverId && s.toolList === 'user');
+      if (perUser) return perUser.enabled;
+      return Boolean(manager?.getTools(serverId)?.available);
+    },
   });
   const adminToken = env.GATEWAY_ADMIN_TOKEN || '';
   const legacyUrlElicitation = parseLegacyUrlElicitation(env.GATEWAY_LEGACY_URL_ELICITATION);
@@ -116,6 +121,23 @@ export function createApp({
     // Connect links are GATEWAY_PUBLIC_URL (which carries BASE_PATH) plus the account path.
     handoff = createHandoff({ db, connections, publicBase: `${publicBase}${accountPath}` });
   }
+  // Per-user tool lists (toolList 'user'): their cache is dropped whenever the user's connection goes away.
+  let userLists = null;
+  if (connections && config.servers.some((server) => server.toolList === 'user')) {
+    userLists = createUserToolLists({ config, catalogue, manager, connections, logger });
+    const disconnect = connections.disconnect;
+    connections.disconnect = async (args) => {
+      const result = await disconnect(args);
+      userLists.dropUser(args.sub);
+      return result;
+    };
+    const suspend = connections.suspendSubject;
+    connections.suspendSubject = async (sub) => {
+      const result = await suspend(sub);
+      userLists.dropUser(sub);
+      return result;
+    };
+  }
   if (config.servers.some((server) => server.auth.mode === 'user') && !connections) {
     throw new Error('servers with auth mode "user" need connected accounts (providers and DATABASE_URL)');
   }
@@ -124,7 +146,7 @@ export function createApp({
   const codec = env.GATEWAY_STATE_SECRET
     ? createRequestStateCodec({ key: env.GATEWAY_STATE_SECRET, ttlSeconds: 600 })
     : null;
-  const accountTools = { connections, handoff, codec, legacyUrlElicitation };
+  const accountTools = { connections, handoff, codec, legacyUrlElicitation, userLists };
   // Built once per app, not per MCP server instance: the per-user limits must be shared across requests.
   const invoker = createInvoker({
     catalogue,
@@ -183,6 +205,7 @@ export function createApp({
     );
     registerCapabilityTools(server, { catalogue, invoker, accounts: accountTools });
     // Direct tools have no account argument, but their readiness and account choice need the user's accounts.
+    await accountTools.userLists?.ensure(user);
     const accountRows = connections && user && hasDirectServers(config) ? await connections.listForUser(user.sub) : [];
     registerDirectTools(server, {
       catalogue, invoker, config, user, accounts: accountTools, accountRows, onSkip,

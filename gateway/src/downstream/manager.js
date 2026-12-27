@@ -471,6 +471,8 @@ export function createDownstreamManager({
 
   /** Concurrent calls for one server share a single discovery run. */
   function discoverState(state) {
+    // A per-user list is never read anonymously, not by the refresh loop nor by an admin refresh.
+    if (isPerUserList(state.server)) return Promise.resolve();
     if (!state.inflight) {
       state.inflight = runDiscovery(state).finally(() => {
         state.inflight = null;
@@ -506,7 +508,8 @@ export function createDownstreamManager({
       stopped = false;
       const pending = [];
       for (const state of states.values()) {
-        if (state.server.enabled) pending.push(discoverState(state));
+        // A per-user list is read with each user's account (listToolsAsUser), never anonymously.
+        if (state.server.enabled && !isPerUserList(state.server)) pending.push(discoverState(state));
       }
       await Promise.all(pending);
     },
@@ -628,38 +631,43 @@ export function createDownstreamManager({
       if (kind === 'provider' && (typeof name !== 'string' || !state.providerItems.some((item) => item.name === name))) {
         throw new Error(`unknown provider item "${String(name).slice(0, 100)}" on server "${serverId}"`);
       }
-      if (kind === 'tool' && (typeof name !== 'string' || !state.tools.some((tool) => tool.name === name))) {
+      // A per-user list is not held by the server state; the catalogue has already checked the name for this user.
+      if (kind === 'tool' && !isPerUserList(state.server) && (typeof name !== 'string' || !state.tools.some((tool) => tool.name === name))) {
         throw new Error(`unknown tool "${String(name).slice(0, 100)}" on server "${serverId}"`);
       }
-      const timeoutMs = state.server.limits.timeoutMs;
-      let bearer = token;
-      for (let attempt = 1; ; attempt += 1) {
-        const seen = { unauthorized: false };
-        const client = new Client({ name: 'toolhub-gateway', version: PKG.version }, {
-          versionNegotiation: { mode: 'auto', probe: { timeoutMs } },
-        });
-        const transport = new StreamableHTTPClientTransport(new URL(state.server.transport.url), {
-          fetch: bearerFetch(() => bearer, seen, fetchImpl),
-        });
-        try {
-          await client.connect(transport, {
-            timeout: timeoutMs,
-            ...(state.verdict ? { prior: state.verdict } : {}),
-          });
-          const request = kind === 'provider'
-            ? { name: 'cp_invoke', arguments: { id: name, arguments: args ?? {} } }
-            : { name, arguments: args ?? {} };
-          return await client.callTool(request, { signal, onprogress, timeout: timeoutMs });
-        } catch (err) {
-          if (seen.unauthorized && attempt === 1) {
-            bearer = await refresh(bearer);
-            continue;
-          }
-          throw err;
-        } finally {
-          await client.close().catch(() => {});
+      const request = kind === 'provider'
+        ? { name: 'cp_invoke', arguments: { id: name, arguments: args ?? {} } }
+        : { name, arguments: args ?? {} };
+      return withUserClient(state, fetchImpl, token, refresh, (client) => client.callTool(request, { signal, onprogress, timeout: state.server.limits.timeoutMs }));
+    },
+
+    /**
+     * Reads a per-user server's tool list (every tools/list page) with one user's access token. The
+     * list is returned to the caller only; it is never stored on the shared state. Errors propagate
+     * (a 401 gets one refresh and one retry, as in callAsUser).
+     *
+     * @param {string} serverId
+     * @param {{ token: string, refresh: (rejectedToken: string) => Promise<string> }} auth
+     * @returns {Promise<object[]>}
+     */
+    async listToolsAsUser(serverId, { token, refresh }) {
+      const state = mustState(serverId);
+      if (stopped || !state.server.enabled || !isPerUserList(state.server)) throw new DownstreamUnavailableError(serverId);
+      return withUserClient(state, fetchImpl, token, refresh, async (client) => {
+        const tools = [];
+        const seenCursors = new Set();
+        let cursor;
+        for (let page = 1; ; page += 1) {
+          if (page > MAX_TOOL_PAGES) throw new Error(`tools/list exceeded ${MAX_TOOL_PAGES} pages`);
+          const params = cursor === undefined ? {} : { cursor };
+          const result = await client.request({ method: 'tools/list', params }, { timeout: state.server.limits.timeoutMs });
+          tools.push(...result.tools);
+          if (!result.nextCursor) return tools;
+          if (seenCursors.has(result.nextCursor)) throw new Error('tools/list returned a repeated cursor');
+          seenCursors.add(result.nextCursor);
+          cursor = result.nextCursor;
         }
-      }
+      });
     },
 
     /**
@@ -717,6 +725,52 @@ export function createDownstreamManager({
  * @param {{ unauthorized: boolean }} seen
  * @param {typeof fetch} fetchImpl
  */
+/** @param {{ toolList?: string }} server */
+export function isPerUserList(server) {
+  return server.toolList === 'user';
+}
+
+/**
+ * Runs one operation on a fresh client that carries one user's bearer token. A 401 makes one forced refresh
+ * (`refresh`, given the rejected token) and one retry. The client is closed after the operation. The server's
+ * own auth header is never sent.
+ * @template T
+ * @param {any} state
+ * @param {typeof fetch} fetchImpl
+ * @param {string} token
+ * @param {(rejectedToken: string) => Promise<string>} refresh
+ * @param {(client: any) => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+async function withUserClient(state, fetchImpl, token, refresh, operation) {
+  const timeoutMs = state.server.limits.timeoutMs;
+  let bearer = token;
+  for (let attempt = 1; ; attempt += 1) {
+    const seen = { unauthorized: false };
+    const client = new Client({ name: 'toolhub-gateway', version: PKG.version }, {
+      versionNegotiation: { mode: 'auto', probe: { timeoutMs } },
+    });
+    const transport = new StreamableHTTPClientTransport(new URL(state.server.transport.url), {
+      fetch: bearerFetch(() => bearer, seen, fetchImpl),
+    });
+    try {
+      await client.connect(transport, {
+        timeout: timeoutMs,
+        ...(state.verdict ? { prior: state.verdict } : {}),
+      });
+      return await operation(client);
+    } catch (err) {
+      if (seen.unauthorized && attempt === 1) {
+        bearer = await refresh(bearer);
+        continue;
+      }
+      throw err;
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+}
+
 function bearerFetch(getToken, seen, fetchImpl) {
   return async (input, init = {}) => {
     const headers = new Headers(init.headers);

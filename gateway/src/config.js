@@ -19,8 +19,10 @@ import { pathToFileURL } from 'node:url';
  * @typedef {{ id: string, title: string, description: string, enabled: boolean, transport: HttpTransport,
  *   groups: string[], auth: ServerAuth, tools: ToolFilter, policy: ServerPolicy, limits: ServerLimits,
  *   capabilityProvider: boolean, trustUpdates: boolean, requireApproval: boolean,
- *   exposeTools: ExposeTools | null }} ServerConfig
+ *   exposeTools: ExposeTools | null, toolList: 'shared' | 'user' }} ServerConfig
  *   (`exposeTools` null means inherit the gateway default)
+ *   (`toolList` 'user': the server's tool list is closed, so it is read per user with that user's connected
+ *   account (auth mode user) and shown only to that user. 'shared' (default): one list, read anonymously)
  * @typedef {'generic' | 'direct'} ExposeTools
  * @typedef {{ id: string, title: string, issuer: string | null, authorizationEndpoint: string | null,
  *   tokenEndpoint: string | null, revocationEndpoint: string | null, userinfoEndpoint: string | null,
@@ -42,7 +44,7 @@ const DISCOVERY_KEYS = ['name', 'url', 'environments', 'groups', 'provider', 'tr
 const EXPOSE_MODES = Object.freeze(['generic', 'direct']);
 const SERVER_KEYS = [
   'id', 'title', 'description', 'enabled', 'transport', 'groups', 'auth', 'tools', 'policy', 'limits',
-  'capabilityProvider', 'trustUpdates', 'requireApproval', 'exposeTools',
+  'capabilityProvider', 'trustUpdates', 'requireApproval', 'exposeTools', 'toolList',
 ];
 
 function fail(msg) {
@@ -381,7 +383,21 @@ function normalizeServer(raw, index, env) {
     trustUpdates: optionalBool(raw.trustUpdates, false, `${at}.trustUpdates`),
     requireApproval: optionalBool(raw.requireApproval, true, `${at}.requireApproval`),
     exposeTools: exposeMode(raw.exposeTools, `${at}.exposeTools`) ?? null,
+    toolList: toolListMode(raw.toolList, `${at}.toolList`, raw.auth),
   };
+}
+
+/**
+ * @param {any} v
+ * @param {string} where
+ * @param {any} auth  The raw auth setting: a per-user list needs the user's connected account.
+ * @returns {'shared' | 'user'}
+ */
+function toolListMode(v, where, auth) {
+  if (v === undefined || v === 'shared') return 'shared';
+  if (v !== 'user') fail(`${where} must be "shared" or "user"`);
+  if (!auth || auth.mode !== 'user') fail(`${where} "user" needs auth mode "user", so that each user's list is read with that user's account`);
+  return 'user';
 }
 
 /** Recursively freeze plain objects and arrays. */
