@@ -50,12 +50,13 @@ docker run --rm -p 3000:3000 -v "$PWD/gateway.config.js:/config/gateway.config.j
 | `OIDC_CLIENT_ID` | The gateway's browser client at Tunnus (confidential, code flow with PKCE). Also the audience that back-channel logout tokens must carry. |
 | `OIDC_CLIENT_SECRET` | The browser client's secret. Never logged. |
 | `OIDC_REDIRECT_URI` | Public URL of `/auth/callback`, for example `https://gateway.example.org/gateway/auth/callback`. Its path must be `BASE_PATH` + `/auth/callback`. |
+| `GATEWAY_ACCOUNT_PATH` | Optional prefix under `BASE_PATH` for every browser-facing route (`auth/*`, `account`, `account/connect/*`, `account/callback/*`, the connect links, cookie paths and the redirect URI). Default empty. Use it when another web app on the same host and `BASE_PATH` already owns `<BASE_PATH>/auth/callback`, e.g. `/gateway`. Format: a leading `/`, `[a-z0-9-]` segments, no trailing slash. `/mcp`, `/health`, `/metrics`, `/admin` and the protected-resource metadata stay where they are. `GATEWAY_PUBLIC_URL` is unchanged (path = `BASE_PATH`); connect links append the account path. With it set, `OIDC_REDIRECT_URI` must be `BASE_PATH` + `GATEWAY_ACCOUNT_PATH` + `/auth/callback`. |
 
 Two more variables belong to the CLI, not the server: `GATEWAY_URL` and `GATEWAY_ADMIN_TOKEN` (see [Admin CLI](#admin-cli)). `migrate` and `purge` read `DATABASE_URL` and `AUDIT_RETENTION_DAYS` instead.
 
 The browser login needs `DATABASE_URL`, `SESSION_SECRET`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` and `OIDC_ISSUER` together. With only some of them set it stays off and the startup log names the missing settings (names only, never values). Downstream secrets are never set here. A server's `auth` names the variable that holds its secret (`valueEnv`, `clientSecretEnv`), and the variable must be set or startup fails.
 
-Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document. With the browser login configured, `<BASE_PATH>/account`, `<BASE_PATH>/auth/login`, `<BASE_PATH>/auth/callback`, `<BASE_PATH>/auth/logout` and `<BASE_PATH>/auth/backchannel-logout` are served; otherwise those paths answer 404.
+Routes: `GET /health` returns `{"status":"ok"}`. `GET /metrics` is bearer-gated. `/mcp` is the MCP Streamable HTTP endpoint. `<BASE_PATH>/admin/...` is the admin API (see [Admin CLI](#admin-cli)). With `AUTH_MODE=oauth`, `GET <BASE_PATH>/.well-known/oauth-protected-resource/mcp` serves the RFC 9728 metadata document. With the browser login configured, `<BASE_PATH>/account`, `<BASE_PATH>/auth/login`, `<BASE_PATH>/auth/callback`, `<BASE_PATH>/auth/logout` and `<BASE_PATH>/auth/backchannel-logout` are served; otherwise those paths answer 404. With `GATEWAY_ACCOUNT_PATH` set, the same paths are served under `<BASE_PATH><GATEWAY_ACCOUNT_PATH>` instead, and the un-prefixed ones answer 404.
 
 ## Database
 
@@ -144,7 +145,7 @@ A call that needs a connected account (a user-mode server, or a provider item wi
 
 **Readiness** is per user. `search_capabilities` and `describe_capability` show `ready`, `connect_account`, `select_account` or `unavailable`. `unavailable` means the server is down, the provider is not configured, or no user is signed in. A missing account is never reported as "not authorised" or as a missing capability. `describe_capability` also lists the usable accounts (id and label only). Direct-mode descriptions are unchanged.
 
-**The connect link** is `<GATEWAY_PUBLIC_URL>/account/connect/<provider>?pending=<id>`. It opens a confirm page, which needs a browser session of the user who made the call. A signed-out visitor is sent to sign-in and back to the link. Another user's session gets `403` and nothing changes. An expired link (10 minutes) or a used one gets `410`. The confirm POST is single use: it marks the link used, then starts the provider consent as on the account page.
+**The connect link** is `<GATEWAY_PUBLIC_URL>/account/connect/<provider>?pending=<id>`, with `<GATEWAY_ACCOUNT_PATH>` inserted before `/account` when it is set. It opens a confirm page, which needs a browser session of the user who made the call. A signed-out visitor is sent to sign-in and back to the link. Another user's session gets `403` and nothing changes. An expired link (10 minutes) or a used one gets `410`. The confirm POST is single use: it marks the link used, then starts the provider consent as on the account page.
 
 **Per client type.** The gateway tells the client type from the request (see the verification note below).
 

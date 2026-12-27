@@ -3,6 +3,22 @@
 // No browser setting at all is the normal case and logs nothing.
 import { trustedUrl } from '../auth/index.js';
 
+/**
+ * GATEWAY_ACCOUNT_PATH: an optional prefix, under BASE_PATH, for every browser-facing route (login, callback,
+ * logout, back-channel logout, account pages, connect links). Empty (the default) keeps them at BASE_PATH.
+ * Format: empty, or one or more "/segment" parts with [a-z0-9-] segments and no trailing slash.
+ * @param {string | undefined} value
+ * @returns {string} the normalised path, "" when unset
+ */
+export function normalizeAccountPath(value) {
+  const trimmed = String(value ?? '').trim();
+  if (trimmed === '') return '';
+  if (!/^(\/[a-z0-9-]+)+$/.test(trimmed)) {
+    throw new Error('GATEWAY_ACCOUNT_PATH must start with "/", use only [a-z0-9-] segments and have no trailing slash (for example "/gateway")');
+  }
+  return trimmed;
+}
+
 /** Settings besides DATABASE_URL that switch the browser login on. Names only; never values. */
 export const BROWSER_LOGIN_VARS = ['SESSION_SECRET', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_REDIRECT_URI'];
 

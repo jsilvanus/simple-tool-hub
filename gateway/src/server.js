@@ -54,6 +54,7 @@ async function main() {
     ? createDiscoverySync({
       discoveries: config.discoveries,
       staticServerIds: new Set(config.servers.map((s) => s.id)),
+      staticTransportUrls: config.servers.map((s) => s.transport.url),
       env,
       logger,
       refreshIntervalMs: discoveryRefreshMs,

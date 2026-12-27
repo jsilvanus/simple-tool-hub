@@ -181,7 +181,7 @@ behaviour (`gateway/src/account/index.js`, `gateway/src/auth/browser-oidc.js`):
 
 - `token_endpoint_auth_method`: the gateway sends the secret in the form body (`client_secret_post`).
 - `grant_types`: only `authorization_code`. The gateway does not use refresh tokens.
-- `redirect_uris`: the gateway's `OIDC_REDIRECT_URI`, exactly.
+- `redirect_uris`: the gateway's `OIDC_REDIRECT_URI`, exactly. With `GATEWAY_ACCOUNT_PATH` set, its path is `<BASE_PATH><GATEWAY_ACCOUNT_PATH>/auth/callback`.
 - `backchannel_logout_uri`: `https` is required (Tunnus accepts `http` only for `localhost` or `127.0.0.1`).
   Tunnus posts to it with a 5-second timeout and treats any non-2xx answer as a failure.
 - `first_party: true`: no consent screen for the gateway's own sign-in (as for other first-party clients).
@@ -254,7 +254,8 @@ below apply to any OAuth 2.0 or OIDC provider. The gateway's setup is in `gatewa
 Register the gateway as a confidential client with the provider. Use one client for all connected-account
 providers of one provider, and one redirect URI per provider:
 
-- Redirect URI: `https://<gateway host><BASE_PATH>/account/callback/<provider id>`, exactly. The gateway
+- Redirect URI: `https://<gateway host><BASE_PATH><GATEWAY_ACCOUNT_PATH>/account/callback/<provider id>`, exactly (the
+  account path is empty unless `GATEWAY_ACCOUNT_PATH` is set). The gateway
   sends this value at the authorization and the token request, so it must match character for character.
 - Grant types: `authorization_code`, plus `refresh_token` when the provider issues refresh tokens (use
   `offline_access` or the provider's equivalent in `scopes`).

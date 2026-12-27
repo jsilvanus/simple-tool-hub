@@ -15,6 +15,7 @@ import { createAdminRouter } from './admin/api.js';
 import { createInvoker, parseInvokeLimits } from './invoke.js';
 import { createUserLimiter } from './limits.js';
 import { createAccountRouter } from './account/index.js';
+import { normalizeAccountPath } from './account/config.js';
 import { createCipher, parseKeyRing } from './accounts/crypto.js';
 import { createConnectedAccounts } from './accounts/service.js';
 import { createHandoff } from './accounts/handoff.js';
@@ -75,6 +76,8 @@ export function createApp({
     throw new Error(`AUTH_MODE=${authMode} is not supported; use "none" or "oauth"`);
   }
   const basePath = normalizeBasePath(env.BASE_PATH);
+  // Browser-facing routes live under BASE_PATH + GATEWAY_ACCOUNT_PATH (empty by default). Throws when malformed.
+  const accountPath = normalizeAccountPath(env.GATEWAY_ACCOUNT_PATH);
   const gate = authMode === 'oauth'
     ? createOAuthGate({ env, basePath, logger, options: authOptions })
     : null;
@@ -109,8 +112,9 @@ export function createApp({
     }
     if (!env.GATEWAY_PUBLIC_URL) throw new Error('connected accounts need GATEWAY_PUBLIC_URL');
     const publicBase = env.GATEWAY_PUBLIC_URL.replace(/\/+$/, '');
-    connections = createConnectedAccounts({ db, providers: config.providers, cipher, env, publicOrigin, basePath, logger });
-    handoff = createHandoff({ db, connections, publicBase });
+    connections = createConnectedAccounts({ db, providers: config.providers, cipher, env, publicOrigin, basePath: `${basePath}${accountPath}`, logger });
+    // Connect links are GATEWAY_PUBLIC_URL (which carries BASE_PATH) plus the account path.
+    handoff = createHandoff({ db, connections, publicBase: `${publicBase}${accountPath}` });
   }
   if (config.servers.some((server) => server.auth.mode === 'user') && !connections) {
     throw new Error('servers with auth mode "user" need connected accounts (providers and DATABASE_URL)');
@@ -218,9 +222,9 @@ export function createApp({
   }
   // Browser login and account pages: only with DATABASE_URL and the browser-login settings.
   const account = createAccountRouter({
-    env, basePath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0, connections, handoff,
+    env, basePath, accountPath, db, logger, forgetSubject: gate ? gate.forgetSubject : () => 0, connections, handoff,
   });
-  if (account) r.use(account);
+  if (account) r.use(accountPath || '/', account);
   if (gate) {
     r.get(gate.metadataRoutePath, gate.metadataHandler);
     // requireAuth sets req.auth; toNodeHandler forwards it to the MCP handler as authInfo.
