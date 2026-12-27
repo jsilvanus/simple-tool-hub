@@ -90,6 +90,8 @@ export function createUserToolLists({
       cache.get(sub).set(server.id, { accountId: account.id, fetchedAt: now() });
       failedAt.delete(`${sub}\0${server.id}`);
     } catch (err) {
+      // A read that finished after the user was dropped must not touch the newer state.
+      if ((generation.get(sub) ?? 0) !== gen) return;
       failedAt.set(`${sub}\0${server.id}`, now());
       forget(sub, server.id);
       // Name and code only: the message can carry downstream text.
@@ -157,6 +159,7 @@ export function createUserToolLists({
     /** Drops everything held for one user: their lists, cache and pending state. Call on disconnect or suspension. */
     dropUser(sub) {
       generation.set(sub, (generation.get(sub) ?? 0) + 1);
+      for (const key of [...failedAt.keys()]) if (key.startsWith(`${sub}\0`)) failedAt.delete(key);
       cache.delete(sub);
       inflight.delete(sub);
       needing.delete(sub);

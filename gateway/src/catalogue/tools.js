@@ -29,7 +29,12 @@ export const TOOLS_LIST_CACHE_HINT = Object.freeze({
 /** @param {AccountTools | null | undefined} accounts @param {import('../auth/index.js').GatewayUser | null} user */
 async function accountRowsOf(accounts, user) {
   if (!user || !accounts?.connections) return [];
-  return accounts.connections.listForUser(user.sub);
+  try {
+    return await accounts.connections.listForUser(user.sub);
+  } catch {
+    // Shared tools do not need the account rows; a database error must not fail their search or describe.
+    return [];
+  }
 }
 
 /** The decoded requestState of a retry, when it has the shape the gateway mints. Otherwise undefined. */
