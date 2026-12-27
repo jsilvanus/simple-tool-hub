@@ -6,6 +6,8 @@
 // vanished account, a failed read, a disconnect or a suspension drops the entry, and the next request reads again.
 
 export const USER_LIST_TTL_MS = 5 * 60_000;
+/** After a failed read, the same user and server are not read again for this long. */
+export const FAILURE_BACKOFF_MS = 60_000;
 
 /**
  * @typedef {{ id: string, title: string }} NeedsConnection
@@ -46,6 +48,17 @@ export function createUserToolLists({
     return usable.find((row) => row.isDefault) ?? (usable.length === 1 ? usable[0] : null);
   }
 
+  /** Bumped per user on drop, so a read that started before the drop cannot write its result back. @type {Map<string, number>} */
+  const generation = new Map();
+  /** Failed reads, so a server that keeps failing is not retried on every request. @type {Map<string, number>} */
+  const failedAt = new Map();
+
+  /** Whether the user is in the server's groups (an empty list means every user). */
+  function allowedFor(user, server) {
+    if (server.groups.length === 0) return true;
+    return Boolean(user) && server.groups.some((group) => (user.groups ?? []).includes(group));
+  }
+
   /** Drops one user's cached list for one server. */
   function forget(sub, serverId) {
     cache.get(sub)?.delete(serverId);
@@ -61,16 +74,23 @@ export function createUserToolLists({
   async function readFor(sub, server, account) {
     const entry = cache.get(sub)?.get(server.id);
     if (entry && entry.accountId === account.id && now() - entry.fetchedAt < ttlMs) return;
+    const failure = failedAt.get(`${sub}\0${server.id}`);
+    if (failure !== undefined && now() - failure < FAILURE_BACKOFF_MS) return;
+    const gen = generation.get(sub) ?? 0;
     try {
       const token = await connections.getAccessToken(account.id, sub);
       const tools = await manager.listToolsAsUser(server.id, {
         token,
         refresh: (rejected) => connections.refreshAfterRejection(account.id, sub, rejected),
       });
+      // The user was dropped (disconnect, suspension) while this read was running: discard it.
+      if ((generation.get(sub) ?? 0) !== gen) return;
       catalogue.setUserTools(sub, server.id, tools);
       if (!cache.has(sub)) cache.set(sub, new Map());
       cache.get(sub).set(server.id, { accountId: account.id, fetchedAt: now() });
+      failedAt.delete(`${sub}\0${server.id}`);
     } catch (err) {
+      failedAt.set(`${sub}\0${server.id}`, now());
       forget(sub, server.id);
       // Name and code only: the message can carry downstream text.
       logger.warn({ serverId: server.id, userId: sub, error: String(/** @type {any} */ (err)?.code ?? err?.name ?? 'Error') }, 'per-user tool list not read');
@@ -85,9 +105,20 @@ export function createUserToolLists({
   async function ensure(user) {
     if (!user || perUser.length === 0) return;
     const sub = user.sub;
-    const rows = await connections.listForUser(sub);
+    let rows;
+    try {
+      rows = await connections.listForUser(sub);
+    } catch (err) {
+      // A database error must not fail requests that use only shared tools; per-user tools simply are not shown.
+      logger.warn({ userId: sub, error: String(/** @type {any} */ (err)?.name ?? 'Error') }, 'connected accounts not read for per-user lists');
+      return;
+    }
     const missing = [];
     for (const server of perUser) {
+      if (!allowedFor(user, server)) {
+        forget(sub, server.id);
+        continue;
+      }
       const account = usableAccount(rows, /** @type {{ provider: string }} */ (server.auth).provider);
       if (!account) {
         forget(sub, server.id);
@@ -119,11 +150,13 @@ export function createUserToolLists({
      * @returns {NeedsConnection[]}
      */
     needsConnection(user) {
-      if (!user) return perUser.map((server) => ({ id: server.id, title: server.title }));
-      return [...(needing.get(user.sub) ?? [])];
+      // Only servers the user may use (by their groups). Without a user there is nothing to show.
+      const allowed = perUser.filter((server) => allowedFor(user, server)).map((server) => server.id);
+      return [...(needing.get(user?.sub ?? '') ?? [])].filter((entry) => allowed.includes(entry.id));
     },
     /** Drops everything held for one user: their lists, cache and pending state. Call on disconnect or suspension. */
     dropUser(sub) {
+      generation.set(sub, (generation.get(sub) ?? 0) + 1);
       cache.delete(sub);
       inflight.delete(sub);
       needing.delete(sub);

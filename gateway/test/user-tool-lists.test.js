@@ -199,3 +199,27 @@ test('per-user lists: a failed read shows no tools and does not throw', async ()
   assert.ok(!text.includes('tok-alice'));
   assert.ok(!text.includes('tool-alice'));
 });
+
+test('per-user lists: a group-restricted server is not shown to users outside its groups, and a shared list is refused', async () => {
+  const fixture = await startClosedListServer();
+  try {
+    const config = { servers: [closedServer(fixture.url, { groups: ['staff'] })], providers: [] };
+    const manager = createDownstreamManager({ config, env: {} });
+    await manager.start();
+    const connections = fakeConnections({});
+    const catalogue = createCatalogue({ config, isAvailable: () => true });
+    const lists = createUserToolLists({ config, catalogue, manager, connections, logger: silentLogger() });
+    const outsider = { sub: 'dave', groups: ['other'] };
+    await lists.ensure(outsider);
+    assert.deepEqual(lists.needsConnection(outsider), []);
+    const member = { sub: 'erin', groups: ['staff'] };
+    await lists.ensure(member);
+    assert.deepEqual(lists.needsConnection(member), [{ id: 'closed', title: 'Closed service' }]);
+    // A shared list for a per-user server never reaches the shared records.
+    catalogue.ingest('closed', [toolFor('anyone')]);
+    assert.deepEqual(catalogue.visibleCapabilities(member), []);
+    assert.deepEqual(catalogue.visibleCapabilities(outsider), []);
+  } finally {
+    await fixture.stop();
+  }
+});

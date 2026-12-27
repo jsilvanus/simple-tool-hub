@@ -471,6 +471,8 @@ export function createDownstreamManager({
 
   /** Concurrent calls for one server share a single discovery run. */
   function discoverState(state) {
+    // A per-user list is never read anonymously, not by the refresh loop nor by an admin refresh.
+    if (isPerUserList(state.server)) return Promise.resolve();
     if (!state.inflight) {
       state.inflight = runDiscovery(state).finally(() => {
         state.inflight = null;

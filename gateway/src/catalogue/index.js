@@ -289,6 +289,11 @@ export function createCatalogue({
       logger.warn({ serverId }, 'catalogue ignored tools from an unknown server');
       return;
     }
+    if (server.toolList === 'user') {
+      // A closed list is never shared; it is only held per user (setUserTools).
+      logger.warn({ serverId }, 'catalogue ignored a shared list for a per-user server');
+      return;
+    }
     const firstDiscovery = !primed.has(serverId);
     const discoveredAt = new Date(now()).toISOString();
     const seen = new Set();
