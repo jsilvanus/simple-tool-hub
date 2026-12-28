@@ -14,7 +14,7 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 export async function startFakeProvider({ clientId, clientSecret }) {
   const key = makeRsaKey('provider-key');
   const state = {
-    /** @type {{ sub: string, email: string | null, name?: string }} identity the next authorization returns */
+    /** @type {{ sub: string, email: string | null, name?: string, extraClaims?: Record<string, unknown> }} identity the next authorization returns */
     identity: { sub: 'provider-user-1', email: 'member@provider.test' },
     expiresIn: 3600,
     /** Issue an ID token when the request carries `openid`. */
