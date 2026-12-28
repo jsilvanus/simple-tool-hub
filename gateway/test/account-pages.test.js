@@ -71,8 +71,9 @@ test('the account page marks an agent account and an own connection the AI does 
       { id: 'agent', providerId: 'library', label: 'Kanttori <agentti>', state: 'active', isDefault: false, isAgent: true },
     ],
   });
-  assert.ok(html.includes('The AI uses only this agent for Library. To use your own connection again, disconnect the agent.'));
-  assert.ok(html.includes('The AI does not use this connection while an agent is connected to Library. To use it again, disconnect the agent.'));
+  assert.ok(html.includes('The AI uses only agent accounts for Library. To use your own connection again, disconnect every agent connected to it.'));
+  assert.ok(html.includes('The AI does not use this connection while an agent is connected to Library. To use it again, disconnect every agent connected to it.'));
+  assert.ok(!html.includes('(default)'), 'a hidden own connection is not shown as the default');
   assert.ok(html.includes('(agent)'));
   assert.ok(html.includes('Kanttori &lt;agentti&gt;'), 'labels are escaped');
 });

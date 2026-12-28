@@ -114,11 +114,12 @@ export function accountPage({ basePath, email, csrf, providers = [], accounts = 
       const status = STATE_TEXT[/** @type {keyof typeof STATE_TEXT} */ (a.state)] ?? 'Unknown';
       let note = '';
       if (a.isAgent) {
-        note = `<p class="note">The AI uses only this agent for ${esc(provider.title)}. To use your own connection again, disconnect the agent.</p>`;
+        note = `<p class="note">The AI uses only agent accounts for ${esc(provider.title)}. To use your own connection again, disconnect every agent connected to it.</p>`;
       } else if (a.aiHidden) {
-        note = `<p class="note">The AI does not use this connection while an agent is connected to ${esc(provider.title)}. To use it again, disconnect the agent.</p>`;
+        note = `<p class="note">The AI does not use this connection while an agent is connected to ${esc(provider.title)}. To use it again, disconnect every agent connected to it.</p>`;
       }
-      return `<li><strong>${esc(a.label)}</strong>${a.isAgent ? ' (agent)' : ''} &mdash; ${esc(status)}${a.isDefault ? ' (default)' : ''}${note}<br>${actions.join('')}</li>`;
+      const defaultText = a.isDefault && !a.aiHidden ? ' (default)' : '';
+      return `<li><strong>${esc(a.label)}</strong>${a.isAgent ? ' (agent)' : ''} &mdash; ${esc(status)}${defaultText}${note}<br>${actions.join('')}</li>`;
     });
     const list = rows.length > 0 ? `<ul>${rows.join('')}</ul>` : '<p>No account connected.</p>';
     const connect = `<form method="post" action="${base}/account/connect/${esc(provider.id)}">${token}<button type="submit">${mine.length > 0 ? 'Connect another account' : 'Connect account'}</button></form>`;
