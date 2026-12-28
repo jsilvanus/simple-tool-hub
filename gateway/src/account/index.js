@@ -11,6 +11,25 @@ import { newSessionId } from '../db/stores.js';
 import { AccountError } from '../accounts/errors.js';
 import { browserLoginConfig } from './config.js';
 import { PAGE_HEADERS, accountPage, accountPageHeaders, connectConfirmPage, messagePage, signedOutPage } from './pages.js';
+import { aiVisibleAccounts } from '../accounts/readiness.js';
+
+/**
+ * The account rows for the account page, each marked when it is an agent account, and when the AI does not
+ * use it because an agent is connected to the same service (see accounts/readiness.js).
+ * @param {Array<{ id: string, providerId: string, label: string, state: string, isDefault: boolean, isAgent?: boolean }>} accounts
+ */
+function markAiUse(accounts) {
+  const visible = new Set(aiVisibleAccounts(accounts).map((a) => a.id));
+  return accounts.map((a) => ({
+    id: a.id,
+    providerId: a.providerId,
+    label: a.label,
+    state: a.state,
+    isDefault: a.isDefault,
+    isAgent: a.isAgent === true,
+    aiHidden: a.isAgent !== true && !visible.has(a.id),
+  }));
+}
 
 export const SESSION_COOKIE = 'gw_session';
 export const LOGIN_COOKIE = 'gw_login';
@@ -109,9 +128,7 @@ export function createAccountRouter({ env, basePath: gatewayBasePath, accountPat
       email: session.email,
       csrf: derive(secret, 'csrf', session.sid),
       providers,
-      accounts: accounts.map((a) => ({
-        id: a.id, providerId: a.providerId, label: a.label, state: a.state, isDefault: a.isDefault,
-      })),
+      accounts: markAiUse(accounts),
     }));
   });
 

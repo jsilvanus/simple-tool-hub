@@ -95,7 +95,7 @@ export function connectConfirmPage({ basePath, providerId, providerTitle, pendin
 /**
  * @param {{ basePath: string, email: string | null, csrf: string,
  *   providers?: Array<{ id: string, title: string }>,
- *   accounts?: Array<{ id: string, providerId: string, label: string, state: string, isDefault: boolean }> }} options
+ *   accounts?: Array<{ id: string, providerId: string, label: string, state: string, isDefault: boolean, isAgent?: boolean, aiHidden?: boolean }> }} options
  */
 export function accountPage({ basePath, email, csrf, providers = [], accounts = [] }) {
   const base = esc(basePath);
@@ -112,7 +112,14 @@ export function accountPage({ basePath, email, csrf, providers = [], accounts = 
       }
       actions.push(`<form class="inline" method="post" action="${base}/account/accounts/${esc(a.id)}/disconnect">${token}<button type="submit" class="secondary">Disconnect</button></form>`);
       const status = STATE_TEXT[/** @type {keyof typeof STATE_TEXT} */ (a.state)] ?? 'Unknown';
-      return `<li><strong>${esc(a.label)}</strong> &mdash; ${esc(status)}${a.isDefault ? ' (default)' : ''}<br>${actions.join('')}</li>`;
+      let note = '';
+      if (a.isAgent) {
+        note = `<p class="note">The AI uses only agent accounts for ${esc(provider.title)}. To use your own connection again, disconnect every agent connected to it.</p>`;
+      } else if (a.aiHidden) {
+        note = `<p class="note">The AI does not use this connection while an agent is connected to ${esc(provider.title)}. To use it again, disconnect every agent connected to it.</p>`;
+      }
+      const defaultText = a.isDefault && !a.aiHidden ? ' (default)' : '';
+      return `<li><strong>${esc(a.label)}</strong>${a.isAgent ? ' (agent)' : ''} &mdash; ${esc(status)}${defaultText}${note}<br>${actions.join('')}</li>`;
     });
     const list = rows.length > 0 ? `<ul>${rows.join('')}</ul>` : '<p>No account connected.</p>';
     const connect = `<form method="post" action="${base}/account/connect/${esc(provider.id)}">${token}<button type="submit">${mine.length > 0 ? 'Connect another account' : 'Connect account'}</button></form>`;
