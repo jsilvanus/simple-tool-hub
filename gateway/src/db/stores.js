@@ -180,7 +180,7 @@ export function createAccountStore() {
     /** @param {any} q @param {string} sub */
     async listForUser(q, sub) {
       const { rows } = await q.query(
-        `SELECT id, provider_id, account_label, state, is_default, created_at
+        `SELECT id, provider_id, account_label, state, is_default, is_agent, created_at
            FROM connected_accounts WHERE user_sub = $1 ORDER BY provider_id, created_at, id`,
         [sub],
       );
@@ -191,20 +191,21 @@ export function createAccountStore() {
      * active again. The first account of a provider becomes the default. Tokens are written separately,
      * once the id is known (the encryption AAD contains it).
      * @param {any} q
-     * @param {{ userSub: string, providerId: string, subject: string, label: string, scopes: string[] }} account
+     * @param {{ userSub: string, providerId: string, subject: string, label: string, scopes: string[], isAgent?: boolean }} account
      * @returns {Promise<{ id: string, isDefault: boolean, inserted: boolean }>}
      */
-    async upsert(q, { userSub, providerId, subject, label, scopes }) {
+    async upsert(q, { userSub, providerId, subject, label, scopes, isAgent = false }) {
       const { rows } = await q.query(
         `INSERT INTO connected_accounts
-           (user_sub, provider_id, provider_subject, account_label, scopes, is_default, token_ciphertext, token_kid, state, updated_at)
+           (user_sub, provider_id, provider_subject, account_label, scopes, is_default, token_ciphertext, token_kid, state, updated_at, is_agent)
          VALUES ($1, $2, $3, $4, $5,
                  NOT EXISTS (SELECT 1 FROM connected_accounts WHERE user_sub = $1 AND provider_id = $2),
-                 $6, '', 'active', now())
+                 $6, '', 'active', now(), $7)
          ON CONFLICT (user_sub, provider_id, provider_subject) DO UPDATE SET
-           account_label = EXCLUDED.account_label, scopes = EXCLUDED.scopes, state = 'active', updated_at = now()
+           account_label = EXCLUDED.account_label, scopes = EXCLUDED.scopes, state = 'active', updated_at = now(),
+           is_agent = EXCLUDED.is_agent
          RETURNING id, is_default, (xmax = 0) AS inserted`,
-        [userSub, providerId, subject, label, scopes, Buffer.alloc(0)],
+        [userSub, providerId, subject, label, scopes, Buffer.alloc(0), isAgent],
       );
       return { id: rows[0].id, isDefault: rows[0].is_default, inserted: rows[0].inserted };
     },

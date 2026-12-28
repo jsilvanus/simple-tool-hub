@@ -38,7 +38,7 @@ async function withBareSchema(fn) {
 }
 
 test('migrations apply once; a second run applies nothing and the tables exist', { skip: dbSkip }, () => withTestDatabase(async (db, schema) => {
-  assert.deepEqual(db.applied, ['001_initial.sql', '002_connected_accounts.sql', '003_pending_connections.sql']);
+  assert.deepEqual(db.applied, ['001_initial.sql', '002_connected_accounts.sql', '003_pending_connections.sql', '004_account_agent.sql']);
   assert.deepEqual(await runMigrations(db.pool), []);
   const { rows } = await db.pool.query(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, [schema],
@@ -58,7 +58,7 @@ test('a runner waits for the advisory lock, and concurrent runners apply each mi
   assert.equal(finished, false, 'the runner must wait while another session holds the lock');
   await holder.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
   holder.release();
-  assert.deepEqual(await running, ['001_initial.sql', '002_connected_accounts.sql', '003_pending_connections.sql']);
+  assert.deepEqual(await running, ['001_initial.sql', '002_connected_accounts.sql', '003_pending_connections.sql', '004_account_agent.sql']);
 }));
 
 test('two runners started together apply each migration exactly once', { skip: dbSkip }, () => withBareSchema(async (pool) => {

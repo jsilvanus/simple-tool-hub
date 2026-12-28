@@ -8,6 +8,7 @@ import { ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/cli
 import { auditInvoke } from './audit.js';
 import { DownstreamUnavailableError } from './downstream/manager.js';
 import { AccountError } from './accounts/errors.js';
+import { aiVisibleAccounts } from './accounts/readiness.js';
 import { accountProviderOf } from './config.js';
 
 export const DEFAULT_RATE_LIMIT_PER_MIN = 60;
@@ -351,7 +352,7 @@ export function createInvoker({
    */
   async function chooseAccount({ user, provider, requested, handoffState, capabilityId }) {
     const rows = await connections.listForUser(user.sub);
-    const mine = rows.filter((row) => row.providerId === provider);
+    const mine = aiVisibleAccounts(rows).filter((row) => row.providerId === provider);
     if (requested !== undefined) {
       const row = mine.find((candidate) => candidate.id === requested);
       if (!row) return { kind: 'not_found' };

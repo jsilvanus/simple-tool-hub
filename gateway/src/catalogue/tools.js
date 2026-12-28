@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { getUser } from '../auth/index.js';
 import { notFound, toolError } from '../invoke.js';
 import { deliveryOf, handoffAnswer, selectAnswer } from '../accounts/responses.js';
+import { aiVisibleAccounts } from '../accounts/readiness.js';
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT } from './search.js';
 import { directTools, hasDirectServers, TOOLS_LIST_TTL_MS } from './direct.js';
 
@@ -30,7 +31,7 @@ export const TOOLS_LIST_CACHE_HINT = Object.freeze({
 async function accountRowsOf(accounts, user) {
   if (!user || !accounts?.connections) return [];
   try {
-    return await accounts.connections.listForUser(user.sub);
+    return aiVisibleAccounts(await accounts.connections.listForUser(user.sub));
   } catch {
     // Shared tools do not need the account rows; a database error must not fail their search or describe.
     return [];
