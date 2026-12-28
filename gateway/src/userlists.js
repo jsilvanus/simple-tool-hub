@@ -5,6 +5,8 @@
 // Lists are cached per (user, server) for `ttlMs` and tied to the account they were read with: a changed or
 // vanished account, a failed read, a disconnect or a suspension drops the entry, and the next request reads again.
 
+import { aiVisibleAccounts } from './accounts/readiness.js';
+
 export const USER_LIST_TTL_MS = 5 * 60_000;
 /** After a failed read, the same user and server are not read again for this long. */
 export const FAILURE_BACKOFF_MS = 60_000;
@@ -43,7 +45,7 @@ export function createUserToolLists({
 
   /** @param {{ providerId: string, state: string, isDefault: boolean, id: string }[]} rows @param {string} provider */
   function usableAccount(rows, provider) {
-    const usable = rows.filter((row) => row.providerId === provider && row.state === 'active');
+    const usable = aiVisibleAccounts(rows).filter((row) => row.providerId === provider && row.state === 'active');
     if (usable.length === 0) return null;
     return usable.find((row) => row.isDefault) ?? (usable.length === 1 ? usable[0] : null);
   }

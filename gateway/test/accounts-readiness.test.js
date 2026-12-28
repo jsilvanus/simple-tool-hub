@@ -1,7 +1,7 @@
 // Readiness of a connected-account capability, per user (docs/mcp-gateway-plan.md section 8). Pure: no database.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accountReadiness } from '../src/accounts/readiness.js';
+import { accountReadiness, aiVisibleAccounts } from '../src/accounts/readiness.js';
 
 const row = (id, state = 'active', isDefault = false, providerId = 'library') => ({ id, providerId, label: `${id}@x.test`, state, isDefault });
 const up = { providerId: 'library', serverUp: true, providerKnown: true, signedIn: true };
@@ -46,4 +46,29 @@ test('unavailable when the server is down, the provider is unknown, or nobody is
   assert.equal(accountReadiness({ ...up, serverUp: false, accounts }).readiness, 'unavailable');
   assert.equal(accountReadiness({ ...up, providerKnown: false, accounts }).readiness, 'unavailable');
   assert.equal(accountReadiness({ ...up, signedIn: false, accounts }).readiness, 'unavailable');
+});
+
+const agentRow = (id, state = 'active', isDefault = false, providerId = 'library') => ({ ...row(id, state, isDefault, providerId), isAgent: true });
+
+test('an active agent account hides the person\'s own accounts of the same provider from the AI', () => {
+  const rows = [row('own', 'active', true), agentRow('agent')];
+  assert.deepEqual(aiVisibleAccounts(rows).map((a) => a.id), ['agent']);
+  const result = accountReadiness({ ...up, accounts: rows });
+  assert.equal(result.readiness, 'ready');
+  assert.deepEqual(result.accounts, [{ id: 'agent', label: 'agent@x.test' }]);
+});
+
+test('a suspended agent does not hide the person\'s own account', () => {
+  const rows = [row('own', 'active', true), agentRow('agent', 'suspended')];
+  assert.deepEqual(aiVisibleAccounts(rows).map((a) => a.id), ['own', 'agent']);
+});
+
+test('an agent on one provider does not hide the person\'s accounts of another provider', () => {
+  const rows = [row('own', 'active', true, 'other'), agentRow('agent', 'active', true, 'library')];
+  assert.deepEqual(aiVisibleAccounts(rows).map((a) => a.id), ['own', 'agent']);
+});
+
+test('without an agent every account stays visible to the AI', () => {
+  const rows = [row('a'), row('b')];
+  assert.deepEqual(aiVisibleAccounts(rows), rows);
 });

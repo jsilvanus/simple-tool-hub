@@ -16,7 +16,7 @@ const STATE_RE = /^[A-Za-z0-9_-]{16,256}$/;
 const LABEL_MAX = 200;
 
 /**
- * @typedef {{ id: string, provider_id: string, account_label: string, state: string, is_default: boolean, created_at: Date }} AccountListRow
+ * @typedef {{ id: string, provider_id: string, account_label: string, state: string, is_default: boolean, is_agent: boolean, created_at: Date }} AccountListRow
  */
 
 /**
@@ -116,7 +116,7 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
   /**
    * The provider's subject for the account, and its label. The ID token wins; userinfo fills in what it
    * lacks (and supplies the subject for a provider that issues no ID token).
-   * @returns {Promise<{ subject: string, label: string }>}
+   * @returns {Promise<{ subject: string, label: string, isAgent: boolean }>}
    */
   async function resolveIdentity(def, tokens) {
     const idClaims = tokens.claims ?? {};
@@ -130,7 +130,10 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
       }
     }
     if (!subject) throw new AccountError('missing_subject');
-    return { subject, label: labelFrom(claims, def) || subject };
+    // An agent without an email shows its name, not its subject id.
+    const isAgent = idClaims.account_type === 'agent' || claims.account_type === 'agent';
+    const agentName = isAgent && typeof claims.name === 'string' && claims.name.trim() !== '' ? claims.name.trim().slice(0, LABEL_MAX) : '';
+    return { subject, label: labelFrom(claims, def) || agentName || subject, isAgent };
   }
 
   // Refreshes for one account are serialised inside this process; across processes the row lock
@@ -274,7 +277,7 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
 
       const scopes = tokens.scope ? tokens.scope.split(' ').filter(Boolean) : def.scopes;
       const saved = await withTransaction(pool, async (client) => {
-        const row = await db.accounts.upsert(client, { userSub: sub, providerId, subject: identity.subject, label: identity.label, scopes });
+        const row = await db.accounts.upsert(client, { userSub: sub, providerId, subject: identity.subject, label: identity.label, scopes, isAgent: identity.isAgent });
         const payload = tokenPayload(tokens);
         await db.accounts.setTokens(client, row.id, {
           ciphertext: cipher.encrypt(JSON.stringify(payload), aadAccount(sub, providerId, row.id)),
@@ -296,7 +299,7 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
     /**
      * The user's accounts, ordered by provider then creation.
      * @param {string} sub
-     * @returns {Promise<Array<{ id: string, providerId: string, label: string, state: string, isDefault: boolean, createdAt: Date }>>}
+     * @returns {Promise<Array<{ id: string, providerId: string, label: string, state: string, isDefault: boolean, isAgent: boolean, createdAt: Date }>>}
      */
     async listForUser(sub) {
       const rows = /** @type {AccountListRow[]} */ (await db.accounts.listForUser(pool, sub));
@@ -306,6 +309,7 @@ export function createConnectedAccounts({ db, providers, cipher, env, publicOrig
         label: r.account_label,
         state: r.state,
         isDefault: r.is_default,
+        isAgent: r.is_agent,
         createdAt: r.created_at,
       }));
     },
