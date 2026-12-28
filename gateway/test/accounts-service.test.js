@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateConfig } from '../src/config.js';
 import { createConnectedAccounts } from '../src/accounts/service.js';
+import { accountReadiness, aiVisibleAccounts } from '../src/accounts/readiness.js';
 import { AccountError } from '../src/accounts/errors.js';
 import { createCipher, kidOf, parseKeyRing } from '../src/accounts/crypto.js';
 import { rekeyAll } from '../src/accounts/rekey.js';
@@ -313,6 +314,49 @@ test('rekey moves every token and pending verifier to the active key, and a seco
     assert.ok(await onlyNew.getAccessToken(accountId, 'user-a'), 'the token decrypts under the new key alone');
 
     assert.deepEqual(await rekeyAll({ pool: db.pool, cipher: rotated }), { accounts: 0, pendingStates: 0 }, 'a second run has nothing to do');
+  } finally {
+    await provider.close();
+  }
+}));
+
+test('an agent connection stores is_agent and labels the account with the agent name, not its subject id', { skip: dbSkip }, () => withTestDatabase(async (db) => {
+  await addUser(db, 'user-a');
+  const { provider, service } = await setup(db, { extraProvider: { scopes: ['openid', 'profile', 'offline_access'] } });
+  try {
+    provider.state.identity = { sub: 'agent-7', email: null, extraClaims: { account_type: 'agent', name: 'Kanttori-agentti' } };
+    const { accountId } = await connect(service, { sub: 'user-a' });
+    const row = await accountRow(db, accountId);
+    assert.equal(row.is_agent, true);
+    assert.equal(row.account_label, 'Kanttori-agentti');
+    assert.equal(row.provider_subject, 'agent-7');
+  } finally {
+    await provider.close();
+  }
+}));
+
+test('while an agent exists for a provider, the person\'s own account is hidden; a rejected agent refresh asks to reconnect, never falls back', { skip: dbSkip }, () => withTestDatabase(async (db) => {
+  await addUser(db, 'user-a');
+  const { provider, service } = await setup(db, { extraProvider: { scopes: ['openid', 'email', 'profile', 'offline_access'] } });
+  try {
+    const own = await connect(service, { sub: 'user-a' });
+    provider.state.identity = { sub: 'agent-7', email: null, extraClaims: { account_type: 'agent', name: 'Kanttori-agentti' } };
+    const agent = await connect(service, { sub: 'user-a', sessionId: 'session-2' });
+    const rows = await service.listForUser('user-a');
+    const ownRow = rows.find((r) => r.id === own.accountId);
+    const agentRow = rows.find((r) => r.id === agent.accountId);
+    assert.equal(ownRow.isAgent, false);
+    assert.equal(agentRow.isAgent, true);
+    const ready = (accounts) => accountReadiness({ providerId: 'fake', accounts, serverUp: true, providerKnown: true, signedIn: true });
+    assert.deepEqual(aiVisibleAccounts(rows).map((r) => r.id), [agent.accountId]);
+    assert.equal(ready(rows).readiness, 'ready');
+    assert.deepEqual(ready(rows).accounts.map((a) => a.id), [agent.accountId]);
+
+    // The agent's refresh token is rejected: the agent becomes reauthorization_required.
+    await db.pool.query("UPDATE connected_accounts SET state = 'reauthorization_required' WHERE id = $1", [agent.accountId]);
+    const after = await service.listForUser('user-a');
+    assert.equal(ready(after).readiness, 'connect_account');
+    assert.equal(ready(after).reconnect, true);
+    assert.deepEqual(ready(after).accounts, [], 'the own account is not offered');
   } finally {
     await provider.close();
   }

@@ -58,9 +58,15 @@ test('an active agent account hides the person\'s own accounts of the same provi
   assert.deepEqual(result.accounts, [{ id: 'agent', label: 'agent@x.test' }]);
 });
 
-test('a suspended agent does not hide the person\'s own account', () => {
-  const rows = [row('own', 'active', true), agentRow('agent', 'suspended')];
-  assert.deepEqual(aiVisibleAccounts(rows).map((a) => a.id), ['own', 'agent']);
+test('a suspended or reauthorization_required agent still hides the person\'s own account, and asks to reconnect', () => {
+  for (const state of ['suspended', 'reauthorization_required']) {
+    const rows = [row('own', 'active', true), agentRow('agent', state, true)];
+    assert.deepEqual(aiVisibleAccounts(rows).map((a) => a.id), ['agent'], state);
+    const result = accountReadiness({ ...up, accounts: rows });
+    assert.equal(result.readiness, 'connect_account', state);
+    assert.equal(result.reconnect, true, state);
+    assert.deepEqual(result.accounts, [], state);
+  }
 });
 
 test('an agent on one provider does not hide the person\'s accounts of another provider', () => {

@@ -180,6 +180,7 @@ export async function startFakeProvider({ clientId, clientSecret }) {
         aud: clientId,
         sub: entry.sub,
         email: entry.email,
+        ...(entry.extraClaims ?? {}),
         nonce: entry.nonce ?? undefined,
         iat: nowSec(),
         exp: nowSec() + 300,

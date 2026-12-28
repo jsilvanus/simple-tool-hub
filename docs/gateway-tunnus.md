@@ -294,6 +294,12 @@ When the user signs in to Tunnus as an agent (an ID token with `account_type` = 
 account is stored with `is_agent` set. Such an account shows the agent's `name` claim as its label when
 the agent has no email, instead of its subject id.
 
-While an agent account is active for a provider, the AI sees only the agent accounts for that provider:
-the user's own accounts for it are hidden from tool lists, readiness, the account choice of an invoke and
-the direct tools. The account page still lists every account. A suspended agent hides nothing.
+While an agent account exists for a provider, in any state, the AI sees only the agent accounts for that
+provider: the user's own accounts for it are hidden from tool lists, readiness, the account choice of an
+invoke and the direct tools. A suspended or reauthorization_required agent therefore hides them too, and the
+service answers as needing a connection (reconnect) rather than using the person's rights. The own accounts
+come back only when the user disconnects the agent on the account page. The account page still lists every
+account.
+
+For the agent's name to reach the gateway, the Tunnus provider must request the `profile` scope (Tunnus sends
+the agent's `name` claim only with it), as well as `openid` and `email`.

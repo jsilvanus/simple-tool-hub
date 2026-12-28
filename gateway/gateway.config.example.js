@@ -31,7 +31,7 @@ export default {
       issuer: 'https://idp.example.com',
       clientId: 'toolhub-gateway-connect',
       clientSecretEnv: 'EXAMPLE_IDP_CLIENT_SECRET',
-      scopes: ['openid', 'email', 'offline_access'],
+      scopes: ['openid', 'email', 'profile', 'offline_access'],
       resource: 'https://downstream.example.com/mcp',
       usePkce: true,
     },
