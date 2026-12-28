@@ -98,9 +98,10 @@ for (let step = 0; step < 10 && !p.url.startsWith(`${hub}/`); step++) {
 assert.ok(p.url.startsWith(`${hub}/`), `expected return to hub, got ${p.url}`);
 assert.equal(p.res.status, 200);
 
-// 3. Cards are filtered by the groups claim.
+// 3. Cards are filtered by the groups claim. The MCP section always shows the gateway card (views.js, the
+// same as test/hub.test.js expects), last, after the sections' tools.
 const titles = [...p.body.matchAll(/card-title">([^<]+)/g)].map((m) => m[1]);
-assert.deepEqual(titles, ['Open tool', 'All group tool']);
+assert.deepEqual(titles, ['Open tool', 'All group tool', 'Tool Hub MCP Gateway']);
 
 // 4. Forward-auth endpoint.
 const cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
